@@ -1,6 +1,6 @@
 # 🌕 Lịch Vạn Niên, Tử Vi Phong Thủy & Tiện Ích Taskbar Đa Màn Hình
 
-![Version](https://img.shields.io/badge/version-0.2.5-blue)
+![Version](https://img.shields.io/badge/version-0.2.6-blue)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Windows%2010%20(x86--64)-0078D6)
 ![Windhawk](https://img.shields.io/badge/Windhawk-Mod-orange)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)

@@ -4,7 +4,7 @@
 // @name:vi-VN      Lịch Vạn Niên & Tử Vi Phong Thủy
 // @description     Displays the Vietnamese Lunar Calendar, 24 Solar Terms, Five Elements (Ngũ Hành), Google Calendar notes, personalized daily Horoscope (Tử Vi), live Taskbar System Stats, and independent Multi-Monitor Wi-Fi & Audio controls on Windows 10
 // @description:vi-VN Hiển thị Âm lịch Việt Nam, 24 Tiết khí, Ngũ hành Nạp âm, đồng bộ Google Calendar, Tử Vi cá nhân hóa, khung thông số hệ thống (CPU/GPU/RAM/Mạng/Ping) và cụm điều khiển Wi-Fi & Âm thanh độc lập cho màn hình phụ trên Windows 10
-// @version         0.2.5
+// @version         0.2.6
 // @author          bewbungbu
 // @include         explorer.exe
 // @include         ShellExperienceHost.exe
@@ -9283,6 +9283,59 @@ void RunSecondaryClockUiaLoop() {
 }
 
 void RunTaskbarSystemMonitorLoop() {
+    // 1. Verify this explorer.exe actually owns Shell_TrayWnd (prevents duplicate overlapping widgets
+    //    when Windows spawns secondary explorer.exe processes for File Explorer / /factory / Control Panel)
+    const DWORD myPid = GetCurrentProcessId();
+    while (!g_shuttingDown) {
+        HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (hTray) {
+            DWORD trayPid = 0;
+            GetWindowThreadProcessId(hTray, &trayPid);
+            if (trayPid != 0 && trayPid != myPid) {
+                if (g_sysMonitorStopEvent) SetEvent(g_sysMonitorStopEvent);
+                return;
+            }
+            if (trayPid == myPid) {
+                break;
+            }
+        }
+        if (g_sysMonitorStopEvent) {
+            if (WaitForSingleObject(g_sysMonitorStopEvent, 250) == WAIT_OBJECT_0) return;
+        } else {
+            Sleep(250);
+        }
+    }
+    if (g_shuttingDown) return;
+
+    // 2. Cross-process / cross-mod single-instance mutex so two instances can never display overlapping widgets
+    HANDLE hSingleInstMutex = CreateMutexW(nullptr, FALSE, L"Local\\VnLunarAlmanac_TaskbarMonitor_Mutex");
+    bool ownsSingleInstMutex = false;
+    if (hSingleInstMutex) {
+        ULONGLONG waitStart = GetTickCount64();
+        while (!g_shuttingDown) {
+            DWORD waitM = WaitForSingleObject(hSingleInstMutex, 100);
+            if (waitM == WAIT_OBJECT_0 || waitM == WAIT_ABANDONED) {
+                ownsSingleInstMutex = true;
+                break;
+            }
+            if (g_sysMonitorStopEvent && WaitForSingleObject(g_sysMonitorStopEvent, 0) == WAIT_OBJECT_0) {
+                CloseHandle(hSingleInstMutex);
+                return;
+            }
+            if (GetTickCount64() - waitStart >= 1500ULL) {
+                // Another active mod copy already owns the taskbar widgets -> exit cleanly without duplicating
+                CloseHandle(hSingleInstMutex);
+                if (g_sysMonitorStopEvent) SetEvent(g_sysMonitorStopEvent);
+                return;
+            }
+        }
+        if (g_shuttingDown) {
+            if (ownsSingleInstMutex) ReleaseMutex(hSingleInstMutex);
+            CloseHandle(hSingleInstMutex);
+            return;
+        }
+    }
+
     HRESULT hrCoInit = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     g_userOffsetX = LoadPersistedOffsetX();
     g_secUserOffsetX = LoadPersistedSecOffsetX();
@@ -10383,11 +10436,22 @@ void RunTaskbarSystemMonitorLoop() {
     if (hPdh) FreeLibrary(hPdh);
     if (hIphlp) FreeLibrary(hIphlp);
     if (SUCCEEDED(hrCoInit)) CoUninitialize();
+    if (hSingleInstMutex) {
+        if (ownsSingleInstMutex) ReleaseMutex(hSingleInstMutex);
+        CloseHandle(hSingleInstMutex);
+    }
 }
 
 
 void StartTaskbarSystemMonitor() {
     if (g_shuttingDown || g_target != Target::Explorer) return;
+    if (HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        DWORD trayPid = 0;
+        GetWindowThreadProcessId(hTray, &trayPid);
+        if (trayPid != 0 && trayPid != GetCurrentProcessId()) {
+            return;
+        }
+    }
     if (g_sysMonitorRunning.exchange(true)) return;
 
     std::lock_guard<std::mutex> lock(g_sysMonitorMutex);
@@ -10723,8 +10787,22 @@ bool InstallHook(HMODULE module, PCSTR functionName, Prototype* hook, Prototype*
     return true;
 }
 
+std::atomic<bool> g_isNonShellExplorer{false};
+
+bool IsSecondaryNonShellExplorerProcess() {
+    if (HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        DWORD trayPid = 0;
+        GetWindowThreadProcessId(hTray, &trayPid);
+        if (trayPid != 0 && trayPid != GetCurrentProcessId()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 BOOL Wh_ModInit() {
     g_shuttingDown = false;
+    g_isNonShellExplorer = false;
     g_target = Target::ShellExperienceHost;
     WCHAR moduleFilePath[MAX_PATH];
     switch (GetModuleFileNameW(nullptr, moduleFilePath, ARRAYSIZE(moduleFilePath))) {
@@ -10746,6 +10824,10 @@ BOOL Wh_ModInit() {
     LoadSettings();
 
     if (g_target == Target::Explorer) {
+        if (IsSecondaryNonShellExplorerProcess()) {
+            g_isNonShellExplorer = true;
+            return TRUE;
+        }
         HookWin10ExplorerClockSymbols();
 
         HMODULE kernelBaseModule = GetModuleHandleW(L"kernelbase.dll");
@@ -10777,6 +10859,7 @@ BOOL Wh_ModInit() {
 
 void Wh_ModAfterInit() {
     if (g_target == Target::Explorer) {
+        if (g_isNonShellExplorer.load()) return;
         RefreshTaskbarClock();
         return;
     }
@@ -10794,6 +10877,7 @@ void Wh_ModAfterInit() {
 void Wh_ModUninit() {
     StopGoogleCalendarSyncThreads();
     if (g_target == Target::Explorer) {
+        if (g_isNonShellExplorer.load()) return;
         SysMonitor::StopTaskbarSystemMonitor();
         RemoveAllWin10TrayClockSubclasses();
         ReleaseD2DAndDWriteResources();
@@ -10807,6 +10891,7 @@ void Wh_ModUninit() {
 }
 
 void Wh_ModSettingsChanged() {
+    if (g_target == Target::Explorer && g_isNonShellExplorer.load()) return;
     LoadSettings();
     TriggerGoogleCalendarSyncIfNeeded(true);
 
