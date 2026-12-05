@@ -1,4 +1,4 @@
-# Build & debug artifacts
+# Build & debug artifacts (v0.2.6)
 *.exe
 *.dll
 *.obj
@@ -11,5 +11,7 @@
 # IDE & OS metadata
 .vs/
 .vscode/
+.clangd/
+compile_commands.json
 Thumbs.db
 Desktop.ini
