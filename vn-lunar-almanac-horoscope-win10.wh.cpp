@@ -1,11 +1,12 @@
 // ==WindhawkMod==
 // @id              vn-lunar-almanac-horoscope-win10
-// @name            Vietnamese Lunar Almanac & Personalized Horoscope
-// @name:vi-VN      Lịch Vạn Niên & Tử Vi Phong Thủy
+// @name            Vietnamese Lunar Almanac & Personalized Horoscope (Windows 10)
+// @name:vi-VN      Lịch Vạn Niên & Tử Vi Phong Thủy (Windows 10)
 // @description     Displays the Vietnamese Lunar Calendar, 24 Solar Terms, Five Elements (Ngũ Hành), Google Calendar notes, personalized daily Horoscope (Tử Vi), live Taskbar System Stats, and independent Multi-Monitor Wi-Fi & Audio controls on Windows 10
 // @description:vi-VN Hiển thị Âm lịch Việt Nam, 24 Tiết khí, Ngũ hành Nạp âm, đồng bộ Google Calendar, Tử Vi cá nhân hóa, khung thông số hệ thống (CPU/GPU/RAM/Mạng/Ping) và cụm điều khiển Wi-Fi & Âm thanh độc lập cho màn hình phụ trên Windows 10
 // @version         0.2.6
 // @author          bewbungbu
+// @github          https://github.com/Bewbungbu
 // @include         explorer.exe
 // @include         ShellExperienceHost.exe
 // @architecture    x86-64
@@ -151,6 +152,7 @@ Bản Mod tích hợp **Âm lịch Việt Nam**, **24 Tiết Khí**, **Bát tự
 #include <cwctype>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -527,8 +529,9 @@ std::atomic<bool> g_backgroundSyncLoopStarted{false};
 
 std::mutex g_syncThreadsMutex;
 HANDLE g_stopEvent = nullptr;
-std::thread g_syncWorkerThread;
-std::thread g_periodicLoopThread;
+[[clang::no_destroy]] std::optional<std::thread> g_syncWorkerThread;
+[[clang::no_destroy]] std::optional<std::thread> g_periodicLoopThread;
+std::wstring g_lastCacheAttemptUrl;
 
 std::mutex g_activeHttpMutex;
 HINTERNET g_activeHttpSession = nullptr;
@@ -720,12 +723,16 @@ std::string LoadIcsFromSharedCache(uint64_t expectedUrlHash) {
             if (RegQueryValueExW(hKey, L"IcsData", nullptr, &dataType,
                                  reinterpret_cast<LPBYTE>(buffer.data()), &dataSize) == ERROR_SUCCESS) {
                 RegCloseKey(hKey);
+                hKey = nullptr;
                 if (buffer.find("BEGIN:VCALENDAR") != std::string::npos) {
                     return buffer;
                 }
             }
         }
-        RegCloseKey(hKey);
+        if (hKey) {
+            RegCloseKey(hKey);
+            hKey = nullptr;
+        }
     }
 
     for (const auto& path : GetCandidateIcsCachePaths()) {
@@ -1422,7 +1429,11 @@ void EnsureIcsCacheLoadedInMemory() {
 
     {
         std::lock_guard<std::mutex> lock(g_icsMutex);
-        if (!g_icsEventsByDate.empty() && g_lastSyncedIcsUrl == settings.googleIcsUrl) return;
+        if ((!g_icsEventsByDate.empty() && g_lastSyncedIcsUrl == settings.googleIcsUrl) ||
+            g_lastCacheAttemptUrl == settings.googleIcsUrl) {
+            return;
+        }
+        g_lastCacheAttemptUrl = settings.googleIcsUrl;
     }
 
     uint64_t urlHash = ComputeIcsUrlHash(settings.googleIcsUrl);
@@ -1453,11 +1464,12 @@ void TriggerGoogleCalendarSyncIfNeeded(bool forceSync = false) {
         bool cleared = false;
         {
             std::lock_guard<std::mutex> lock(g_icsMutex);
-            if (!g_icsEventsByDate.empty() || !g_lastSyncedIcsUrl.empty() || g_lastSyncStatus != IcsSyncStatus::None) {
+            if (!g_icsEventsByDate.empty() || !g_lastSyncedIcsUrl.empty() || !g_lastCacheAttemptUrl.empty() || g_lastSyncStatus != IcsSyncStatus::None) {
                 g_icsEventsByDate.clear();
                 g_totalSyncedEventsCount = 0;
                 g_lastIcsSyncTick = 0;
                 g_lastSyncedIcsUrl.clear();
+                g_lastCacheAttemptUrl.clear();
                 g_lastSyncStatus = IcsSyncStatus::None;
                 g_icsDataGeneration.fetch_add(1);
                 cleared = true;
@@ -1492,11 +1504,12 @@ void TriggerGoogleCalendarSyncIfNeeded(bool forceSync = false) {
         g_icsSyncInProgress = false;
         return;
     }
-    if (g_syncWorkerThread.joinable()) {
-        g_syncWorkerThread.join();
+    if (g_syncWorkerThread && g_syncWorkerThread->joinable()) {
+        g_syncWorkerThread->join();
     }
+    g_syncWorkerThread.reset();
 
-    g_syncWorkerThread = std::thread([rawUrls]() {
+    g_syncWorkerThread.emplace([rawUrls]() {
         try {
             uint64_t urlHash = ComputeIcsUrlHash(rawUrls);
             std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> mergedEvents;
@@ -1584,6 +1597,7 @@ void TriggerGoogleCalendarSyncIfNeeded(bool forceSync = false) {
 
 void StartPeriodicGoogleCalendarSyncLoop() {
     if (g_shuttingDown) return;
+    if (GetSettings().googleIcsUrl.empty()) return;
     if (g_backgroundSyncLoopStarted.exchange(true)) return;
     std::lock_guard<std::mutex> lock(g_syncThreadsMutex);
     if (g_shuttingDown) {
@@ -1595,10 +1609,11 @@ void StartPeriodicGoogleCalendarSyncLoop() {
     } else {
         ResetEvent(g_stopEvent);
     }
-    if (g_periodicLoopThread.joinable()) {
-        g_periodicLoopThread.join();
+    if (g_periodicLoopThread && g_periodicLoopThread->joinable()) {
+        g_periodicLoopThread->join();
     }
-    g_periodicLoopThread = std::thread([]() {
+    g_periodicLoopThread.reset();
+    g_periodicLoopThread.emplace([]() {
         while (!g_shuttingDown) {
             DWORD waitRes = g_stopEvent
                 ? WaitForSingleObject(g_stopEvent, 15000)
@@ -1621,22 +1636,24 @@ void StopGoogleCalendarSyncThreads() {
     }
     AbortActiveHttpRequests();
 
-    std::thread periodic;
+    std::optional<std::thread> periodic;
     {
         std::lock_guard<std::mutex> lock(g_syncThreadsMutex);
         periodic = std::move(g_periodicLoopThread);
+        g_periodicLoopThread.reset();
     }
-    if (periodic.joinable()) {
-        periodic.join();
+    if (periodic && periodic->joinable()) {
+        periodic->join();
     }
 
-    std::thread worker;
+    std::optional<std::thread> worker;
     {
         std::lock_guard<std::mutex> lock(g_syncThreadsMutex);
         worker = std::move(g_syncWorkerThread);
+        g_syncWorkerThread.reset();
     }
-    if (worker.joinable()) {
-        worker.join();
+    if (worker && worker->joinable()) {
+        worker->join();
     }
 
     {
@@ -1963,15 +1980,6 @@ void GetVietnameseLunarDate(int sYear, int sMonth, int sDay,
 }
 
 std::wstring FormatTaskbarLunarDate(int sYear, int sMonth, int sDay, bool vi) {
-    static thread_local int32_t cachedKey = 0;
-    static thread_local bool cachedVi = false;
-    static thread_local std::wstring cachedResult;
-
-    int32_t key = MakeDateKey(sYear, sMonth, sDay);
-    if (key == cachedKey && vi == cachedVi && !cachedResult.empty()) {
-        return cachedResult;
-    }
-
     int lDay, lMonth, lYear;
     bool isLeap;
     std::wstring canChi;
@@ -1985,10 +1993,7 @@ std::wstring FormatTaskbarLunarDate(int sYear, int sMonth, int sDay, bool vi) {
         _snwprintf_s(buffer, _TRUNCATE, L"%02d/%02d %s", lDay, lMonth, canChi.c_str());
     }
 
-    cachedKey = key;
-    cachedVi = vi;
-    cachedResult = buffer;
-    return cachedResult;
+    return std::wstring(buffer);
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -4809,10 +4814,62 @@ RECT GetMonitorWorkAreaForWindow(HWND hWnd) {
     return workArea;
 }
 
+struct Win10TooltipOriginalState {
+    LONG_PTR exStyle = 0;
+    int maxTipWidth = -1;
+    RECT margin{};
+};
+
 std::mutex g_win10SubclassedClocksMutex;
 std::vector<HWND> g_win10SubclassedClocks;
 std::vector<HWND> g_win10SubclassedTooltips;
+std::unordered_map<HWND, Win10TooltipOriginalState> g_win10TooltipOrigStates;
 thread_local std::wstring t_win10TooltipBuffer;
+
+void SaveWin10TooltipOriginalState(HWND hTooltipWnd) {
+    if (!hTooltipWnd || !IsWindow(hTooltipWnd)) return;
+    std::lock_guard<std::mutex> lock(g_win10SubclassedClocksMutex);
+    if (g_win10TooltipOrigStates.find(hTooltipWnd) != g_win10TooltipOrigStates.end()) return;
+    Win10TooltipOriginalState orig{};
+    orig.exStyle = GetWindowLongPtrW(hTooltipWnd, GWL_EXSTYLE);
+    orig.maxTipWidth = static_cast<int>(SendMessageW(hTooltipWnd, TTM_GETMAXTIPWIDTH, 0, 0));
+    SendMessageW(hTooltipWnd, TTM_GETMARGIN, 0, reinterpret_cast<LPARAM>(&orig.margin));
+    g_win10TooltipOrigStates[hTooltipWnd] = orig;
+}
+
+void RestoreWin10TooltipOriginalStateOnOwnThread(HWND hTooltipWnd) {
+    if (!hTooltipWnd || !IsWindow(hTooltipWnd)) return;
+    Win10TooltipOriginalState orig{};
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(g_win10SubclassedClocksMutex);
+        auto it = g_win10TooltipOrigStates.find(hTooltipWnd);
+        if (it != g_win10TooltipOrigStates.end()) {
+            orig = it->second;
+            g_win10TooltipOrigStates.erase(it);
+            found = true;
+        }
+    }
+    static auto pSetWindowCompositionAttribute =
+        reinterpret_cast<SetWindowCompositionAttribute_t>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
+    if (pSetWindowCompositionAttribute) {
+        ACCENT_POLICY policy{};
+        policy.AccentState = ACCENT_DISABLED;
+        WINDOWCOMPOSITIONATTRIBDATA data{};
+        data.Attrib = 19; // WCA_ACCENT_POLICY
+        data.pvData = &policy;
+        data.cbData = sizeof(policy);
+        pSetWindowCompositionAttribute(hTooltipWnd, &data);
+    }
+    if (found) {
+        SetWindowLongPtrW(hTooltipWnd, GWL_EXSTYLE, orig.exStyle);
+        SendMessageW(hTooltipWnd, TTM_SETMAXTIPWIDTH, 0, orig.maxTipWidth);
+        SendMessageW(hTooltipWnd, TTM_SETMARGIN, 0, reinterpret_cast<LPARAM>(&orig.margin));
+        SetWindowPos(hTooltipWnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
 
 constexpr UINT_PTR kWin10ClockSubclassId = 0x20261022;
 constexpr UINT_PTR kWin10TooltipSubclassId = 0x20261023;
@@ -4992,6 +5049,10 @@ LRESULT CALLBACK Win10TooltipSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, L
         }
     }
     if (uMsg == WM_NCDESTROY) {
+        {
+            std::lock_guard<std::mutex> lock(g_win10SubclassedClocksMutex);
+            g_win10TooltipOrigStates.erase(hWnd);
+        }
         ForgetWin10SubclassedHwnd(g_win10SubclassedTooltips, hWnd);
         RemoveWindowSubclass(hWnd, Win10TooltipSubclassProc, uIdSubclass);
     }
@@ -5023,6 +5084,7 @@ LRESULT CALLBACK Win10ClockSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPA
                 LRESULT lr = DefSubclassProc(hWnd, uMsg, wParam, lParam);
                 auto* dispInfo = reinterpret_cast<NMTTDISPINFOW*>(lParam);
 
+                SaveWin10TooltipOriginalState(nmhdr->hwndFrom);
                 SendMessageW(nmhdr->hwndFrom, TTM_SETMAXTIPWIDTH, 0, 430);
                 RECT marginRect{12, 10, 12, 14};
                 SendMessageW(nmhdr->hwndFrom, TTM_SETMARGIN, 0, reinterpret_cast<LPARAM>(&marginRect));
@@ -5104,10 +5166,16 @@ void RemoveAllWin10TrayClockSubclasses() {
                     HWND hw = reinterpret_cast<HWND>(p);
                     if (IsWindow(hw)) {
                         RemoveWindowSubclass(hw, Win10TooltipSubclassProc, kWin10TooltipSubclassId);
+                        RestoreWin10TooltipOriginalStateOnOwnThread(hw);
                     }
+                    std::wstring().swap(t_win10TooltipBuffer);
                 },
                 hTooltipWnd);
         }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_win10SubclassedClocksMutex);
+        g_win10TooltipOrigStates.clear();
     }
     for (HWND hClockWnd : clocks) {
         if (IsWindow(hClockWnd)) {
@@ -5128,6 +5196,7 @@ bool HookWin10ExplorerClockSymbols() {
     HMODULE explorerModule = GetModuleHandleW(nullptr);
     if (!explorerModule) return false;
 
+    // explorer.exe
     WindhawkUtils::SYMBOL_HOOK win10Hooks[] = {
         {
             {LR"(protected: virtual long __cdecl ClockButton::v_GetTimeString(unsigned short,unsigned short *,unsigned int))"},
@@ -5338,8 +5407,8 @@ struct StatsColumn {
 };
 
 std::mutex g_sysMonitorMutex;
-std::thread g_sysMonitorThread;
-std::thread g_pingScannerThread;
+[[clang::no_destroy]] std::optional<std::thread> g_sysMonitorThread;
+[[clang::no_destroy]] std::optional<std::thread> g_pingScannerThread;
 HANDLE g_sysMonitorStopEvent = nullptr;
 HANDLE g_sysMonitorWakeEvent = nullptr;
 std::atomic<bool> g_sysMonitorRunning{false};
@@ -5948,7 +6017,7 @@ void RunPingScannerLoop() {
 bool IsWindowCloakedByDwm(HWND hWnd) {
     using DwmGetWindowAttribute_t = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
     static auto pDwmGetWindowAttribute = []() -> DwmGetWindowAttribute_t {
-        HMODULE hDwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        HMODULE hDwm = GetModuleHandleW(L"dwmapi.dll");
         return hDwm ? reinterpret_cast<DwmGetWindowAttribute_t>(GetProcAddress(hDwm, "DwmGetWindowAttribute")) : nullptr;
     }();
     if (!pDwmGetWindowAttribute || !hWnd) return false;
@@ -9137,7 +9206,7 @@ static constexpr GUID kIidIUIAutomation =
 std::mutex g_secClockMarginMutex;
 std::unordered_map<HWND, int> g_secClockMargins;
 std::vector<HWND> g_activeSecTraysForUia;
-std::thread g_secClockUiaThread;
+[[clang::no_destroy]] std::optional<std::thread> g_secClockUiaThread;
 
 int MeasureSecondaryClockMarginWithUia(IUIAutomation* pUia, IUIAutomationCacheRequest* pCacheReq, HWND hSec) {
     if (!pUia || !hSec || !IsWindow(hSec) || !IsWindowVisible(hSec)) return 0;
@@ -9450,7 +9519,13 @@ void RunTaskbarSystemMonitorLoop() {
 
     InitAudioEndpoint();
 
-    HINSTANCE hInst = GetModuleHandleW(nullptr);
+    HINSTANCE hInst = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&RunTaskbarSystemMonitorLoop),
+        &hInst);
+    if (!hInst) hInst = GetModuleHandleW(nullptr);
+
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_DBLCLKS;
@@ -9458,7 +9533,10 @@ void RunTaskbarSystemMonitorLoop() {
     wc.hInstance = hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_SIZEWE);
     wc.lpszClassName = kStatsWidgetClassName;
-    RegisterClassExW(&wc);
+    bool statsClassReg = (RegisterClassExW(&wc) != 0);
+    if (!statsClassReg) {
+        Wh_Log(L"RegisterClassExW failed for %s (err=%lu)", kStatsWidgetClassName, GetLastError());
+    }
 
     WNDCLASSEXW wcSecTray{};
     wcSecTray.cbSize = sizeof(wcSecTray);
@@ -9467,7 +9545,10 @@ void RunTaskbarSystemMonitorLoop() {
     wcSecTray.hInstance = hInst;
     wcSecTray.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32649));
     wcSecTray.lpszClassName = kSecondaryTrayWidgetClassName;
-    RegisterClassExW(&wcSecTray);
+    bool secTrayClassReg = (RegisterClassExW(&wcSecTray) != 0);
+    if (!secTrayClassReg) {
+        Wh_Log(L"RegisterClassExW failed for %s (err=%lu)", kSecondaryTrayWidgetClassName, GetLastError());
+    }
 
     g_secPopupD2dFactory = d2dFactory;
     if (dwriteFactory) {
@@ -9533,7 +9614,10 @@ void RunTaskbarSystemMonitorLoop() {
     wcAudioPop.hInstance = hInst;
     wcAudioPop.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wcAudioPop.lpszClassName = kSecAudioPopupClassName;
-    RegisterClassExW(&wcAudioPop);
+    bool audioPopClassReg = (RegisterClassExW(&wcAudioPop) != 0);
+    if (!audioPopClassReg) {
+        Wh_Log(L"RegisterClassExW failed for %s (err=%lu)", kSecAudioPopupClassName, GetLastError());
+    }
 
     WNDCLASSEXW wcWifiPop{};
     wcWifiPop.cbSize = sizeof(wcWifiPop);
@@ -9541,7 +9625,10 @@ void RunTaskbarSystemMonitorLoop() {
     wcWifiPop.hInstance = hInst;
     wcWifiPop.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wcWifiPop.lpszClassName = kSecWifiPopupClassName;
-    RegisterClassExW(&wcWifiPop);
+    bool wifiPopClassReg = (RegisterClassExW(&wcWifiPop) != 0);
+    if (!wifiPopClassReg) {
+        Wh_Log(L"RegisterClassExW failed for %s (err=%lu)", kSecWifiPopupClassName, GetLastError());
+    }
 
     using CreateWindowInBand_t = HWND(WINAPI*)(DWORD dwExStyle, LPCWSTR lpClassName, LPCWSTR lpWindowName,
                                                DWORD dwStyle, int X, int Y, int nWidth, int nHeight,
@@ -9551,27 +9638,30 @@ void RunTaskbarSystemMonitorLoop() {
         GetProcAddress(GetModuleHandleW(L"user32.dll"), "CreateWindowInBand"));
 
     HWND hWidget = nullptr;
-    if (pCreateWindowInBand) {
-        hWidget = pCreateWindowInBand(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-            kStatsWidgetClassName,
-            L"",
-            WS_POPUP,
-            0, 0, 0, 0,
-            nullptr, nullptr, hInst, nullptr, 16 /* ZBID_SYSTEM_TOOLS */);
-    }
-    if (!hWidget) {
-        hWidget = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
-            kStatsWidgetClassName,
-            L"",
-            WS_POPUP,
-            0, 0, 0, 0,
-            nullptr, nullptr, hInst, nullptr);
+    if (statsClassReg) {
+        if (pCreateWindowInBand) {
+            hWidget = pCreateWindowInBand(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                kStatsWidgetClassName,
+                L"",
+                WS_POPUP,
+                0, 0, 0, 0,
+                nullptr, nullptr, hInst, nullptr, 16 /* ZBID_SYSTEM_TOOLS */);
+        }
+        if (!hWidget) {
+            hWidget = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                kStatsWidgetClassName,
+                L"",
+                WS_POPUP,
+                0, 0, 0, 0,
+                nullptr, nullptr, hInst, nullptr);
+        }
     }
     g_statsWidgetHwnd.store(hWidget);
 
-    auto createPopupWindow = [&](PCWSTR className) -> HWND {
+    auto createPopupWindow = [&](PCWSTR className, bool classRegistered) -> HWND {
+        if (!classRegistered) return nullptr;
         HWND hw = nullptr;
         if (pCreateWindowInBand) {
             hw = pCreateWindowInBand(
@@ -9587,10 +9677,11 @@ void RunTaskbarSystemMonitorLoop() {
         }
         return hw;
     };
-    g_secAudioPopupHwnd = createPopupWindow(kSecAudioPopupClassName);
-    g_secWifiPopupHwnd = createPopupWindow(kSecWifiPopupClassName);
+    g_secAudioPopupHwnd = createPopupWindow(kSecAudioPopupClassName, audioPopClassReg);
+    g_secWifiPopupHwnd = createPopupWindow(kSecWifiPopupClassName, wifiPopClassReg);
 
     auto createSecondaryTrayWidget = [&](SecondaryTrayInstance* pInst) -> HWND {
+        if (!secTrayClassReg) return nullptr;
         HWND hw = nullptr;
         if (pCreateWindowInBand) {
             hw = pCreateWindowInBand(
@@ -9617,6 +9708,7 @@ void RunTaskbarSystemMonitorLoop() {
     };
 
     auto createSecondaryStatsWidget = [&]() -> HWND {
+        if (!statsClassReg) return nullptr;
         HWND hw = nullptr;
         if (pCreateWindowInBand) {
             hw = pCreateWindowInBand(
@@ -10388,12 +10480,6 @@ void RunTaskbarSystemMonitorLoop() {
     }
     g_cachedPrimaryTrayHwnd.store(nullptr);
     g_statsWidgetHwnd.store(nullptr);
-    primaryStatsSurface.Release();
-    if (hWidget && IsWindow(hWidget)) {
-        DestroyWindow(hWidget);
-    }
-    UnregisterClassW(kStatsWidgetClassName, hInst);
-
     CloseAllSecondaryPopups();
     g_audioPopupSurface.Release();
     g_wifiPopupSurface.Release();
@@ -10401,16 +10487,11 @@ void RunTaskbarSystemMonitorLoop() {
     g_secAudioPopupHwnd = nullptr;
     if (g_secWifiPopupHwnd && IsWindow(g_secWifiPopupHwnd)) DestroyWindow(g_secWifiPopupHwnd);
     g_secWifiPopupHwnd = nullptr;
-    UnregisterClassW(kSecAudioPopupClassName, hInst);
-    UnregisterClassW(kSecWifiPopupClassName, hInst);
 
-    if (g_secPopupFmtTitle) { g_secPopupFmtTitle->Release(); g_secPopupFmtTitle = nullptr; }
-    if (g_secPopupFmtBody) { g_secPopupFmtBody->Release(); g_secPopupFmtBody = nullptr; }
-    if (g_secPopupFmtSmall) { g_secPopupFmtSmall->Release(); g_secPopupFmtSmall = nullptr; }
-    if (g_secPopupFmtIcon) { g_secPopupFmtIcon->Release(); g_secPopupFmtIcon = nullptr; }
-    if (g_secPopupFmtCenter) { g_secPopupFmtCenter->Release(); g_secPopupFmtCenter = nullptr; }
-    if (g_secPopupFmtRight) { g_secPopupFmtRight->Release(); g_secPopupFmtRight = nullptr; }
-    g_secPopupD2dFactory = nullptr;
+    primaryStatsSurface.Release();
+    if (hWidget && IsWindow(hWidget)) {
+        DestroyWindow(hWidget);
+    }
 
     UninitAudioEndpoint();
     for (auto& entry : secondaryInstances) {
@@ -10420,7 +10501,19 @@ void RunTaskbarSystemMonitorLoop() {
         if (entry->hStatsWidget && IsWindow(entry->hStatsWidget)) DestroyWindow(entry->hStatsWidget);
     }
     secondaryInstances.clear();
-    UnregisterClassW(kSecondaryTrayWidgetClassName, hInst);
+
+    if (statsClassReg) UnregisterClassW(kStatsWidgetClassName, hInst);
+    if (secTrayClassReg) UnregisterClassW(kSecondaryTrayWidgetClassName, hInst);
+    if (audioPopClassReg) UnregisterClassW(kSecAudioPopupClassName, hInst);
+    if (wifiPopClassReg) UnregisterClassW(kSecWifiPopupClassName, hInst);
+
+    if (g_secPopupFmtTitle) { g_secPopupFmtTitle->Release(); g_secPopupFmtTitle = nullptr; }
+    if (g_secPopupFmtBody) { g_secPopupFmtBody->Release(); g_secPopupFmtBody = nullptr; }
+    if (g_secPopupFmtSmall) { g_secPopupFmtSmall->Release(); g_secPopupFmtSmall = nullptr; }
+    if (g_secPopupFmtIcon) { g_secPopupFmtIcon->Release(); g_secPopupFmtIcon = nullptr; }
+    if (g_secPopupFmtCenter) { g_secPopupFmtCenter->Release(); g_secPopupFmtCenter = nullptr; }
+    if (g_secPopupFmtRight) { g_secPopupFmtRight->Release(); g_secPopupFmtRight = nullptr; }
+    g_secPopupD2dFactory = nullptr;
 
     if (fmtTrayGlyph) fmtTrayGlyph->Release();
     if (fmtTrayText) fmtTrayText->Release();
@@ -10463,18 +10556,21 @@ void StartTaskbarSystemMonitor() {
     if (!g_sysMonitorWakeEvent) {
         g_sysMonitorWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
-    if (g_sysMonitorThread.joinable()) {
-        g_sysMonitorThread.join();
+    if (g_sysMonitorThread && g_sysMonitorThread->joinable()) {
+        g_sysMonitorThread->join();
     }
-    if (g_pingScannerThread.joinable()) {
-        g_pingScannerThread.join();
+    g_sysMonitorThread.reset();
+    if (g_pingScannerThread && g_pingScannerThread->joinable()) {
+        g_pingScannerThread->join();
     }
-    if (g_secClockUiaThread.joinable()) {
-        g_secClockUiaThread.join();
+    g_pingScannerThread.reset();
+    if (g_secClockUiaThread && g_secClockUiaThread->joinable()) {
+        g_secClockUiaThread->join();
     }
-    g_sysMonitorThread = std::thread(RunTaskbarSystemMonitorLoop);
-    g_pingScannerThread = std::thread(RunPingScannerLoop);
-    g_secClockUiaThread = std::thread(RunSecondaryClockUiaLoop);
+    g_secClockUiaThread.reset();
+    g_sysMonitorThread.emplace(RunTaskbarSystemMonitorLoop);
+    g_pingScannerThread.emplace(RunPingScannerLoop);
+    g_secClockUiaThread.emplace(RunSecondaryClockUiaLoop);
 }
 
 void NotifyTaskbarSystemMonitorSettingsChanged() {
@@ -10491,21 +10587,24 @@ void StopTaskbarSystemMonitor() {
         PostMessageW(hw, WM_CANCELMODE, 0, 0);
         PostMessageW(hw, WM_NULL, 0, 0);
     }
-    std::thread worker, pingWorker, uiaWorker;
+    std::optional<std::thread> worker, pingWorker, uiaWorker;
     {
         std::lock_guard<std::mutex> lock(g_sysMonitorMutex);
         worker = std::move(g_sysMonitorThread);
+        g_sysMonitorThread.reset();
         pingWorker = std::move(g_pingScannerThread);
+        g_pingScannerThread.reset();
         uiaWorker = std::move(g_secClockUiaThread);
+        g_secClockUiaThread.reset();
     }
-    if (worker.joinable()) {
-        worker.join();
+    if (worker && worker->joinable()) {
+        worker->join();
     }
-    if (pingWorker.joinable()) {
-        pingWorker.join();
+    if (pingWorker && pingWorker->joinable()) {
+        pingWorker->join();
     }
-    if (uiaWorker.joinable()) {
-        uiaWorker.join();
+    if (uiaWorker && uiaWorker->joinable()) {
+        uiaWorker->join();
     }
     {
         std::lock_guard<std::mutex> lock(g_sysMonitorMutex);
@@ -10846,7 +10945,7 @@ BOOL Wh_ModInit() {
     }
 
     RunFromWindowThreadViaPostMessageMsg();
-    HMODULE user32Module = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE user32Module = GetModuleHandleW(L"user32.dll");
     InstallHook(user32Module, "CreateWindowInBand", CreateWindowInBand_Hook, &CreateWindowInBand_Original);
     InstallHook(user32Module, "CreateWindowInBandEx", CreateWindowInBandEx_Hook, &CreateWindowInBandEx_Original);
     InstallHook(user32Module, "ShowWindow", ShowWindow_Hook, &ShowWindow_Original);
@@ -10894,6 +10993,7 @@ void Wh_ModSettingsChanged() {
     if (g_target == Target::Explorer && g_isNonShellExplorer.load()) return;
     LoadSettings();
     TriggerGoogleCalendarSyncIfNeeded(true);
+    StartPeriodicGoogleCalendarSyncLoop();
 
     if (g_target == Target::Explorer) {
         SysMonitor::NotifyTaskbarSystemMonitorSettingsChanged();
