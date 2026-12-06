@@ -1,11 +1,18 @@
 # 🌕 Lịch Vạn Niên, Tử Vi Phong Thủy & Tiện Ích Taskbar Đa Màn Hình
 
 ![Version](https://img.shields.io/badge/version-0.2.6-blue)
+[![Latest Release](https://img.shields.io/github/v/release/Bewbungbu/vn-lunar-almanac-horoscope?label=latest%20release&color=brightgreen)](https://github.com/Bewbungbu/vn-lunar-almanac-horoscope/releases/latest)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Windows%2010%20(x86--64)-0078D6)
 ![Windhawk](https://img.shields.io/badge/Windhawk-Mod-orange)
 ![License](https://img.shields.io/badge/license-GPL--3.0-green)
 
 Bản Mod dành cho **Windhawk** (hỗ trợ đầy đủ **Windows 11** và **Windows 10**) giúp biến thanh Taskbar và khay Lịch (Calendar Flyout) mặc định của Windows thành một **Lịch Vạn Niên Việt Nam** hoàn chỉnh, kết hợp **Đồng bộ lịch trình Google Calendar (.ics)**, **Tử Vi - Phong Thủy cá nhân hóa theo năm sinh**, **Khung theo dõi thông số hệ thống trực tiếp trên Taskbar (CPU, GPU, RAM, Mạng, Ping)** và **Cụm điều khiển Wi-Fi & Âm thanh độc lập cho màn hình phụ**.
+
+> [!TIP]
+> **🔔 Nhận thông báo tự động khi có bản cập nhật mới:**  
+> Bấm nút **Watch → Custom → Releases** ở góc trên bên phải trang GitHub này để tự động nhận email & thông báo ngay khi có phiên bản mới.  
+> • Xem & tải bản mới nhất: [Releases Latest](https://github.com/Bewbungbu/vn-lunar-almanac-horoscope/releases/latest)  
+> • Theo dõi qua RSS (không cần tài khoản GitHub): [`releases.atom`](https://github.com/Bewbungbu/vn-lunar-almanac-horoscope/releases.atom)
 
 ---
 
@@ -103,3 +110,13 @@ Bản Mod dành cho **Windhawk** (hỗ trợ đầy đủ **Windows 11** và **W
 2. Ở cột menu bên trái, chọn **Tên lịch cá nhân của bạn** dưới mục *Cài đặt cho lịch của tôi (Settings for my calendars)*.
 3. Cuộn xuống gần cuối trang, tìm mục **Địa chỉ bí mật ở định dạng iCal (Secret address in iCal format)**.
 4. Sao chép đường link có dạng `https://calendar.google.com/calendar/ical/.../basic.ics` và dán vào ô **Link Google Calendar cá nhân (.ics)** trong tab **Cài đặt** của Mod.
+
+---
+
+## 📝 Lịch sử cập nhật
+
+* **[v0.2.6](https://github.com/Bewbungbu/vn-lunar-almanac-horoscope/releases/tag/v0.2.6):**
+  * Chống nhân đôi / đè widget khi Windows khởi chạy thêm tiến trình `explorer.exe` phụ (File Explorer / Control Panel) nhờ kiểm tra chủ sở hữu `Shell_TrayWnd` và khóa single-instance mutex.
+  * Tối ưu CPU/GPU/GDI và đồng bộ thời gian thực độc lập giữa khung thông số màn hình chính và màn hình phụ (`metricsGen`).
+  * Nhận diện chính xác DNS công cộng đang cấu hình trên Windows cho tính năng đo Ping.
+  * Xem đầy đủ các bản phát hành tại mục **[Releases](https://github.com/Bewbungbu/vn-lunar-almanac-horoscope/releases)**.
