@@ -22,17 +22,17 @@ Bản Mod dành cho **Windhawk** (hỗ trợ đầy đủ **Windows 11** và **W
 
 | Khay Lịch tháng Âm lịch | Bảng Chi tiết Bát Tự & Tử Vi | Hộp chú thích (Tooltip) |
 | :---: | :---: | :---: |
-| ![Khay Lịch tháng](./H%C3%ACnh/Screenshot%202026-10-22%20123401.png) | ![Bảng chi tiết Tử Vi](./H%C3%ACnh/Screenshot%202026-10-22%20123307.png) | ![Tooltip đồng hồ](./H%C3%ACnh/Screenshot%202026-10-22%20123341.png) |
+| ![Khay Lịch tháng](./images/calendar-flyout.png) | ![Bảng chi tiết Tử Vi](./images/horoscope-detail.png) | ![Tooltip đồng hồ](./images/tooltip-preview.png) |
 
 ### 2. Khung Thông số hệ thống trực tiếp trên Taskbar (CPU, GPU, RAM, Mạng, Ping)
 
-![Khung thông số hệ thống trên Taskbar](./H%C3%ACnh/taskbar-system-stats.png)
+![Khung thông số hệ thống trên Taskbar](./images/taskbar-system-stats.png)
 
 ### 3. Tiện ích Đa Màn Hình: Cụm Wi-Fi & Âm thanh độc lập trên Màn hình phụ (Fluent UI 120fps)
 
 | 2 nút Wi-Fi & Âm thanh trên Taskbar phụ | Bảng điều khiển Wi-Fi & Mạng | Bảng điều khiển Âm thanh (hỗ trợ FxSound) |
 | :---: | :---: | :---: |
-| ![Cụm nút trên Taskbar phụ](./H%C3%ACnh/secondary-tray-wifi-audio.png) | ![Bảng Wi-Fi màn hình phụ](./H%C3%ACnh/secondary-popup-wifi.png) | ![Bảng Âm thanh màn hình phụ](./H%C3%ACnh/secondary-popup-audio.png) |
+| ![Cụm nút trên Taskbar phụ](./images/secondary-tray-wifi-audio.png) | ![Bảng Wi-Fi màn hình phụ](./images/secondary-popup-wifi.png) | ![Bảng Âm thanh màn hình phụ](./images/secondary-popup-audio.png) |
 
 ---
 
@@ -57,7 +57,7 @@ Bản Mod dành cho **Windhawk** (hỗ trợ đầy đủ **Windows 11** và **W
 ### 🖥️ Tiện ích Đa Màn Hình (Multi-Monitor)
 * **Tự động nhận diện tất cả màn hình thứ 2 trở lên** (bỏ qua màn hình chính để tránh trùng lặp), hoạt động **độc lập 100%** — không làm bật hay ảnh hưởng Taskbar màn hình chính.
 * **2 nút trong suốt tách biệt (Wi-Fi / Mạng và Âm thanh) kèm bảng điều khiển nổi Fluent UI 120fps:**
-  * **Wi-Fi & Mạng:** Hiển thị danh sách mạng Wi-Fi khả dụng cùng cường độ sóng, bấm **Kết nối / Ngắt kết nối** trực tiếp (mạng đã lưu hồ sơ), nút **Quét lại (`↻`)**, hiển thị chính xác **Ethernet vật lý thật** (tự động lọc bỏ card mạng ảo Hyper-V, WSL, VPN).
+  * **Wi-Fi & Mạng:** Hiển thị danh sách mạng Wi-Fi khả dụng cùng cường độ sóng và thanh cuộn Fluent, chọn mạng không tự ý ngắt/kết nối, hỗ trợ **nhập mật khẩu trực tiếp trong popup** (WPA3/WPA2/WPA/WEP/Open, nút hiện/ẩn mật khẩu), ô tick **Kết nối tự động**, nút **Quên (Forget)**, tự xóa profile lỗi khi sai mật khẩu, nút **Quét lại (`↻`)** và hiển thị chính xác **Ethernet vật lý thật** (lọc bỏ card mạng ảo Hyper-V, WSL, VPN).
   * **Âm thanh:** Thanh trượt âm lượng mượt 120fps, nút **Tắt/Bật tiếng (Mute)** tức thì, **lăn con lăn chuột trực tiếp trên nút Loa** để tăng/giảm ±2% kèm hiệu ứng cross-fade OSD `%` mượt mà, hỗ trợ **chuyển đổi thiết bị đầu ra** ngay trên màn hình phụ và **tự nhận diện tín hiệu âm thanh thật** để chuyển mượt giữa **`Đang phát`** và **`Đã chọn`**.
   * **Tích hợp thông minh với FxSound:** Khi `FxSound` đang quản lý âm thanh, bấm chọn loa/tai nghe sẽ **chuyển ngầm dưới khay hệ thống** (không bật cửa sổ FxSound), tự động đổi đúng **chế độ Preset theo từng thiết bị** bạn đã cài sẵn (VD: `Music` / `Gaming`), và đồng bộ thời gian thực 0ms kể cả khi đổi trực tiếp trong app FxSound.
 * **Đồng bộ màu & co giãn thông minh:**
