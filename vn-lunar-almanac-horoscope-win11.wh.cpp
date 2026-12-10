@@ -4,14 +4,14 @@
 // @name:vi-VN      Lịch Vạn Niên & Tử Vi Phong Thủy (Windows 11)
 // @description     Displays the Vietnamese Lunar Calendar, 24 Solar Terms, Five Elements (Ngũ Hành), Google Calendar notes, personalized daily Horoscope (Tử Vi), live Taskbar System Stats, and independent Multi-Monitor Wi-Fi & Audio controls on Windows 11
 // @description:vi-VN Hiển thị Âm lịch Việt Nam, 24 Tiết khí, Ngũ hành Nạp âm, đồng bộ Google Calendar, Tử Vi cá nhân hóa, khung thông số hệ thống (CPU/GPU/RAM/Mạng/Ping) và cụm điều khiển Wi-Fi & Âm thanh độc lập cho màn hình phụ trên Windows 11
-// @version         0.2.6
+// @version         0.2.7
 // @author          bewbungbu
 // @github          https://github.com/Bewbungbu
 // @include         explorer.exe
 // @include         ShellExperienceHost.exe
 // @include         ShellHost.exe
 // @architecture    x86-64
-// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lversion -lwinhttp -lurlmon -ld2d1 -ldwrite -lgdi32 -lshell32
+// @compilerOptions -lole32 -loleaut32 -lruntimeobject -lversion -lwinhttp -ld2d1 -ldwrite -lgdi32 -lshell32 -luuid
 // @license         GPL-3.0-only
 // ==/WindhawkMod==
 
@@ -241,7 +241,7 @@ Khi bạn nhập **Năm sinh Âm lịch** trong phần **Cài đặt** (ví dụ
 #include <d2d1.h>
 #include <dwrite.h>
 #include <shellapi.h>
-#include <urlmon.h>
+#include <shlobj.h>
 #include <winhttp.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Devices.Input.h>
@@ -303,8 +303,21 @@ struct ModSettings {
 
 std::mutex g_settingsMutex;
 ModSettings g_settings;
+std::atomic<uint32_t> g_settingsGeneration{1};
+std::atomic<bool> g_fastEnableTaskbarClock{true};
+std::atomic<bool> g_fastEnableTaskbarTooltip{true};
+std::atomic<bool> g_fastEnableCalendarFlyout{true};
 
 std::wstring TrimWhitespace(std::wstring const& text);
+
+std::wstring TruncateUtf16Safe(std::wstring const& s, size_t maxUnits) {
+    if (s.size() <= maxUnits) return s;
+    size_t len = maxUnits;
+    if (len > 0 && s[len - 1] >= 0xD800 && s[len - 1] <= 0xDBFF) {
+        len--;
+    }
+    return s.substr(0, len);
+}
 
 void LoadSettings() {
     ModSettings s;
@@ -343,8 +356,15 @@ void LoadSettings() {
     s.enableCalendarFlyout = Wh_GetIntSetting(L"enableCalendarFlyout") != 0;
     s.enableHoroscopePage = Wh_GetIntSetting(L"enableHoroscopePage") != 0;
 
-    std::lock_guard<std::mutex> lock(g_settingsMutex);
-    g_settings = std::move(s);
+    g_fastEnableTaskbarClock.store(s.enableTaskbarClock, std::memory_order_relaxed);
+    g_fastEnableTaskbarTooltip.store(s.enableTaskbarTooltip, std::memory_order_relaxed);
+    g_fastEnableCalendarFlyout.store(s.enableCalendarFlyout, std::memory_order_relaxed);
+
+    {
+        std::lock_guard<std::mutex> lock(g_settingsMutex);
+        g_settings = std::move(s);
+    }
+    g_settingsGeneration.fetch_add(1, std::memory_order_release);
 }
 
 ModSettings GetSettings() {
@@ -479,6 +499,18 @@ bool TranslateCalendarExtraTextToVi(std::wstring const& rawText, std::wstring& o
         { L"Fri", L"T6" }, { L"Fr", L"T6" },
         { L"Sat", L"T7" }, { L"Sa", L"T7" },
         { L"Sun", L"CN" }, { L"Su", L"CN" },
+        { L"Jan", L"Thg 1" }, { L"January", L"Tháng 1" },
+        { L"Feb", L"Thg 2" }, { L"February", L"Tháng 2" },
+        { L"Mar", L"Thg 3" }, { L"March", L"Tháng 3" },
+        { L"Apr", L"Thg 4" }, { L"April", L"Tháng 4" },
+        { L"May", L"Thg 5" },
+        { L"Jun", L"Thg 6" }, { L"June", L"Tháng 6" },
+        { L"Jul", L"Thg 7" }, { L"July", L"Tháng 7" },
+        { L"Aug", L"Thg 8" }, { L"August", L"Tháng 8" },
+        { L"Sep", L"Thg 9" }, { L"September", L"Tháng 9" },
+        { L"Oct", L"Thg 10" }, { L"October", L"Tháng 10" },
+        { L"Nov", L"Thg 11" }, { L"November", L"Tháng 11" },
+        { L"Dec", L"Thg 12" }, { L"December", L"Tháng 12" },
         { L"Focus", L"Tập trung" },
         { L"End session", L"Kết thúc" },
         { L"mins", L"phút" },
@@ -601,8 +633,8 @@ std::wstring LocalizeTooltipNativeTextToVi(std::wstring const& rawTooltip) {
         size_t pos = 0;
         while ((pos = result.find(r.from, pos)) != std::wstring::npos) {
             if (r.wordBoundary) {
-                bool leftOk = (pos == 0) || !iswalpha(result[pos - 1]);
-                bool rightOk = (pos + fromLen >= result.size()) || !iswalpha(result[pos + fromLen]);
+                bool leftOk = (pos == 0) || !IsCharAlphaW(result[pos - 1]);
+                bool rightOk = (pos + fromLen >= result.size()) || !IsCharAlphaW(result[pos + fromLen]);
                 if (!leftOk || !rightOk) {
                     pos += fromLen;
                     continue;
@@ -742,30 +774,78 @@ std::wstring CleanIcsUrl(std::wstring const& rawUrl) {
     return s;
 }
 
-std::vector<std::wstring> GetCandidateIcsCachePaths() {
-    std::vector<std::wstring> paths;
-    WCHAR buf[MAX_PATH]{};
+struct DpapiDataBlob {
+    DWORD cbData;
+    BYTE* pbData;
+};
 
-    auto addUnique = [&](std::wstring const& p) {
-        if (p.empty()) return;
-        for (const auto& existing : paths) {
-            if (_wcsicmp(existing.c_str(), p.c_str()) == 0) return;
+bool DpapiProtectString(std::string const& plain, std::string& outCipher) {
+    outCipher.clear();
+    if (plain.empty()) return false;
+    HMODULE hCrypt = LoadLibraryExW(L"crypt32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hCrypt) return false;
+    using CryptProtectData_t = BOOL(WINAPI*)(DpapiDataBlob*, LPCWSTR, DpapiDataBlob*, PVOID, PVOID, DWORD, DpapiDataBlob*);
+    auto pProtect = reinterpret_cast<CryptProtectData_t>(GetProcAddress(hCrypt, "CryptProtectData"));
+    bool ok = false;
+    if (pProtect) {
+        DpapiDataBlob inBlob{ static_cast<DWORD>(plain.size()), const_cast<BYTE*>(reinterpret_cast<const BYTE*>(plain.data())) };
+        DpapiDataBlob outBlob{};
+        if (pProtect(&inBlob, L"VnLunarIcsCache", nullptr, nullptr, nullptr, 0x01 /* CRYPTPROTECT_UI_FORBIDDEN */, &outBlob)) {
+            if (outBlob.pbData && outBlob.cbData > 0) {
+                outCipher.assign(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+                ok = true;
+            }
+            if (outBlob.pbData) LocalFree(outBlob.pbData);
         }
-        paths.push_back(p);
-    };
+    }
+    FreeLibrary(hCrypt);
+    return ok;
+}
 
-    if (GetTempPathW(ARRAYSIZE(buf), buf) > 0) {
-        addUnique(std::wstring(buf) + L"windhawk_vn_lunar_gcal_cache.ics");
+bool DpapiUnprotectString(std::string const& cipher, std::string& outPlain) {
+    outPlain.clear();
+    if (cipher.empty()) return false;
+    HMODULE hCrypt = LoadLibraryExW(L"crypt32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hCrypt) return false;
+    using CryptUnprotectData_t = BOOL(WINAPI*)(DpapiDataBlob*, LPWSTR*, DpapiDataBlob*, PVOID, PVOID, DWORD, DpapiDataBlob*);
+    auto pUnprotect = reinterpret_cast<CryptUnprotectData_t>(GetProcAddress(hCrypt, "CryptUnprotectData"));
+    bool ok = false;
+    if (pUnprotect) {
+        DpapiDataBlob inBlob{ static_cast<DWORD>(cipher.size()), const_cast<BYTE*>(reinterpret_cast<const BYTE*>(cipher.data())) };
+        DpapiDataBlob outBlob{};
+        if (pUnprotect(&inBlob, nullptr, nullptr, nullptr, nullptr, 0x01 /* CRYPTPROTECT_UI_FORBIDDEN */, &outBlob)) {
+            if (outBlob.pbData && outBlob.cbData > 0) {
+                outPlain.assign(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+                ok = true;
+            }
+            if (outBlob.pbData) LocalFree(outBlob.pbData);
+        }
     }
-    if (ExpandEnvironmentStringsW(L"%USERPROFILE%\\AppData\\Local\\Temp\\windhawk_vn_lunar_gcal_cache.ics", buf, ARRAYSIZE(buf)) > 0) {
-        addUnique(buf);
+    FreeLibrary(hCrypt);
+    return ok;
+}
+
+std::wstring GetSecureIcsCacheFilePath() {
+    WCHAR storageDir[MAX_PATH]{};
+    if (Wh_GetModStoragePath(storageDir, ARRAYSIZE(storageDir)) > 0 && storageDir[0] != L'\0') {
+        CreateDirectoryW(storageDir, nullptr);
+        std::wstring dir(storageDir);
+        if (!dir.empty() && dir.back() != L'\\') dir.push_back(L'\\');
+        return dir + L"gcal_cache_dpapi.bin";
     }
-    return paths;
+    PWSTR localAppData = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &localAppData)) && localAppData) {
+        std::wstring dir = std::wstring(localAppData) + L"\\VnLunarAlmanac";
+        CoTaskMemFree(localAppData);
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir + L"\\gcal_cache_dpapi.bin";
+    }
+    return {};
 }
 
 constexpr PCWSTR kIcsCacheRegSubKey = L"Software\\Windhawk_VnLunarCalendar_Cache";
 
-void ClearSharedIcsCache() {
+void CleanupLegacyPlaintextIcsCaches() {
     HKEY hKey = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kIcsCacheRegSubKey, 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
         RegDeleteValueW(hKey, L"IcsData");
@@ -773,107 +853,117 @@ void ClearSharedIcsCache() {
         RegDeleteValueW(hKey, L"LastUpdateTick");
         RegCloseKey(hKey);
     }
-    for (const auto& path : GetCandidateIcsCachePaths()) {
-        DeleteFileW(path.c_str());
+    WCHAR buf[MAX_PATH]{};
+    if (GetTempPathW(ARRAYSIZE(buf), buf) > 0) {
+        DeleteFileW((std::wstring(buf) + L"windhawk_vn_lunar_gcal_cache.ics").c_str());
     }
-    WCHAR legacyPublic[MAX_PATH]{};
-    if (ExpandEnvironmentStringsW(L"%PUBLIC%\\windhawk_vn_lunar_gcal_cache.ics", legacyPublic, ARRAYSIZE(legacyPublic)) > 0) {
-        DeleteFileW(legacyPublic);
+    if (ExpandEnvironmentStringsW(L"%USERPROFILE%\\AppData\\Local\\Temp\\windhawk_vn_lunar_gcal_cache.ics", buf, ARRAYSIZE(buf)) > 0 &&
+        buf[0] != L'%') {
+        DeleteFileW(buf);
     }
+    if (ExpandEnvironmentStringsW(L"%PUBLIC%\\windhawk_vn_lunar_gcal_cache.ics", buf, ARRAYSIZE(buf)) > 0 &&
+        buf[0] != L'%') {
+        DeleteFileW(buf);
+    }
+}
+
+void ClearSharedIcsCache() {
+    std::wstring cachePath = GetSecureIcsCacheFilePath();
+    if (!cachePath.empty()) {
+        DeleteFileW(cachePath.c_str());
+    }
+    CleanupLegacyPlaintextIcsCaches();
 }
 
 void SaveIcsToSharedCache(std::string const& rawIcs, uint64_t urlHash) {
-    if (rawIcs.empty()) return;
+    if (rawIcs.empty() || rawIcs.size() > 8 * 1024 * 1024) return;
+
+    CleanupLegacyPlaintextIcsCaches();
+
+    std::wstring cachePath = GetSecureIcsCacheFilePath();
+    if (cachePath.empty()) return;
 
     std::string taggedIcs = FormatUrlHashHeader(urlHash) + rawIcs;
-
-    if (taggedIcs.size() <= 2 * 1024 * 1024) {
-        HKEY hKey = nullptr;
-        if (RegCreateKeyExW(HKEY_CURRENT_USER, kIcsCacheRegSubKey, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-            RegSetValueExW(hKey, L"IcsData", 0, REG_BINARY,
-                           reinterpret_cast<const BYTE*>(taggedIcs.data()),
-                           static_cast<DWORD>(taggedIcs.size()));
-            RegSetValueExW(hKey, L"UrlHash", 0, REG_QWORD,
-                           reinterpret_cast<const BYTE*>(&urlHash), sizeof(urlHash));
-            ULONGLONG nowTick = GetTickCount64();
-            RegSetValueExW(hKey, L"LastUpdateTick", 0, REG_QWORD,
-                           reinterpret_cast<const BYTE*>(&nowTick), sizeof(nowTick));
-            RegCloseKey(hKey);
-        }
-    }
+    std::string cipher;
+    if (!DpapiProtectString(taggedIcs, cipher) || cipher.empty()) return;
 
     WCHAR pidSuffix[32]{};
     _snwprintf_s(pidSuffix, _TRUNCATE, L".tmp.%lu", GetCurrentProcessId());
-    for (const auto& path : GetCandidateIcsCachePaths()) {
-        std::wstring tmpPath = path + pidSuffix;
-        HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0,
-                                   nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hFile != INVALID_HANDLE_VALUE) {
+    std::wstring tmpPath = cachePath + pidSuffix;
+    HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0,
+                               nullptr, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        BY_HANDLE_FILE_INFORMATION fi{};
+        bool isReparse = GetFileInformationByHandle(hFile, &fi) &&
+                         ((fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
+        if (!isReparse) {
             DWORD written = 0;
-            BOOL ok = WriteFile(hFile, taggedIcs.data(), static_cast<DWORD>(taggedIcs.size()), &written, nullptr);
+            BOOL ok = WriteFile(hFile, cipher.data(), static_cast<DWORD>(cipher.size()), &written, nullptr);
             CloseHandle(hFile);
-            if (ok && written == taggedIcs.size()) {
-                MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+            if (ok && written == cipher.size()) {
+                MoveFileExW(tmpPath.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING);
             } else {
                 DeleteFileW(tmpPath.c_str());
             }
+        } else {
+            CloseHandle(hFile);
         }
     }
 }
 
-std::string LoadIcsFromSharedCache(uint64_t expectedUrlHash) {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kIcsCacheRegSubKey, 0, KEY_READ, &hKey) == ERROR_SUCCESS) {
-        uint64_t storedHash = 0;
-        DWORD hashSize = sizeof(storedHash);
-        DWORD hashType = 0;
-        bool hashMatches = (RegQueryValueExW(hKey, L"UrlHash", nullptr, &hashType,
-                                             reinterpret_cast<LPBYTE>(&storedHash), &hashSize) == ERROR_SUCCESS &&
-                            hashType == REG_QWORD && storedHash == expectedUrlHash);
+std::string LoadIcsFromSharedCache(uint64_t expectedUrlHash, ULONGLONG* outFileAgeMs = nullptr) {
+    if (outFileAgeMs) *outFileAgeMs = UINT64_MAX;
+    std::wstring cachePath = GetSecureIcsCacheFilePath();
+    if (cachePath.empty()) return {};
 
-        DWORD dataSize = 0;
-        DWORD dataType = 0;
-        if (hashMatches &&
-            RegQueryValueExW(hKey, L"IcsData", nullptr, &dataType, nullptr, &dataSize) == ERROR_SUCCESS &&
-            dataType == REG_BINARY && dataSize > 32 && dataSize <= 4 * 1024 * 1024) {
-            std::string buffer(dataSize, '\0');
-            if (RegQueryValueExW(hKey, L"IcsData", nullptr, &dataType,
-                                 reinterpret_cast<LPBYTE>(buffer.data()), &dataSize) == ERROR_SUCCESS) {
-                RegCloseKey(hKey);
-                hKey = nullptr;
-                if (buffer.find("BEGIN:VCALENDAR") != std::string::npos) {
-                    return buffer;
-                }
-            }
-        }
-        if (hKey) {
-            RegCloseKey(hKey);
-            hKey = nullptr;
+    HANDLE hFile = CreateFileW(cachePath.c_str(), GENERIC_READ,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return {};
+
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(hFile, &fi) ||
+        (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(hFile);
+        return {};
+    }
+
+    if (outFileAgeMs) {
+        FILETIME ftNow{};
+        GetSystemTimeAsFileTime(&ftNow);
+        ULARGE_INTEGER uNow{}, uMod{};
+        uNow.LowPart = ftNow.dwLowDateTime;
+        uNow.HighPart = ftNow.dwHighDateTime;
+        uMod.LowPart = fi.ftLastWriteTime.dwLowDateTime;
+        uMod.HighPart = fi.ftLastWriteTime.dwHighDateTime;
+        if (uNow.QuadPart >= uMod.QuadPart) {
+            *outFileAgeMs = (uNow.QuadPart - uMod.QuadPart) / 10000ULL;
+        } else {
+            *outFileAgeMs = 0;
         }
     }
 
-    for (const auto& path : GetCandidateIcsCachePaths()) {
-        HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hFile != INVALID_HANDLE_VALUE) {
-            DWORD fileSize = GetFileSize(hFile, nullptr);
-            if (fileSize > 32 && fileSize <= 8 * 1024 * 1024) {
-                std::string buffer(fileSize, '\0');
-                DWORD bytesRead = 0;
-                if (ReadFile(hFile, buffer.data(), fileSize, &bytesRead, nullptr) && bytesRead > 0) {
-                    CloseHandle(hFile);
-                    buffer.resize(bytesRead);
-                    if (CheckCachedUrlHashHeader(buffer, expectedUrlHash) &&
-                        buffer.find("BEGIN:VCALENDAR") != std::string::npos) {
-                        return buffer;
-                    }
-                    continue;
-                }
-            }
-            CloseHandle(hFile);
-        }
+    DWORD fileSize = fi.nFileSizeLow;
+    if (fi.nFileSizeHigh != 0 || fileSize < 32 || fileSize > 10 * 1024 * 1024) {
+        CloseHandle(hFile);
+        return {};
     }
 
+    std::string cipher(fileSize, '\0');
+    DWORD bytesRead = 0;
+    BOOL ok = ReadFile(hFile, cipher.data(), fileSize, &bytesRead, nullptr);
+    CloseHandle(hFile);
+    if (!ok || bytesRead == 0) return {};
+    cipher.resize(bytesRead);
+
+    std::string plain;
+    if (!DpapiUnprotectString(cipher, plain)) return {};
+    if (CheckCachedUrlHashHeader(plain, expectedUrlHash) &&
+        plain.find("BEGIN:VCALENDAR") != std::string::npos) {
+        return plain;
+    }
     return {};
 }
 
@@ -921,26 +1011,46 @@ std::wstring UnescapeIcsText(std::wstring const& raw) {
         cleaned.push_back(unescaped[i]);
     }
 
-    struct Entity { PCWSTR code; PCWSTR ch; };
-    static const Entity kEntities[] = {
-        { L"&nbsp;", L" " },
-        { L"&lt;",   L"<" },
-        { L"&gt;",   L">" },
-        { L"&quot;", L"\"" },
-        { L"&#39;",  L"'" },
-        { L"&amp;",  L"&" },
-    };
-    for (const auto& e : kEntities) {
-        size_t pos = 0;
-        size_t codeLen = wcslen(e.code);
-        size_t chLen = wcslen(e.ch);
-        while ((pos = cleaned.find(e.code, pos)) != std::wstring::npos) {
-            cleaned.replace(pos, codeLen, e.ch);
-            pos += chLen;
+    // Single-pass HTML entity decoder (named + numeric &#dec; / &#xhex;)
+    std::wstring decoded;
+    decoded.reserve(cleaned.size());
+    for (size_t i = 0; i < cleaned.size(); i++) {
+        if (cleaned[i] == L'&') {
+            size_t semi = cleaned.find(L';', i + 1);
+            if (semi != std::wstring::npos && semi - i <= 12) {
+                std::wstring ent = cleaned.substr(i + 1, semi - i - 1);
+                if (ent == L"nbsp") { decoded.push_back(L' '); i = semi; continue; }
+                if (ent == L"lt") { decoded.push_back(L'<'); i = semi; continue; }
+                if (ent == L"gt") { decoded.push_back(L'>'); i = semi; continue; }
+                if (ent == L"quot") { decoded.push_back(L'"'); i = semi; continue; }
+                if (ent == L"apos") { decoded.push_back(L'\''); i = semi; continue; }
+                if (ent == L"amp") { decoded.push_back(L'&'); i = semi; continue; }
+                if (ent.size() >= 2 && ent[0] == L'#') {
+                    unsigned long cp = 0;
+                    wchar_t* endPtr = nullptr;
+                    if (ent[1] == L'x' || ent[1] == L'X') {
+                        cp = wcstoul(ent.c_str() + 2, &endPtr, 16);
+                    } else {
+                        cp = wcstoul(ent.c_str() + 1, &endPtr, 10);
+                    }
+                    if (endPtr && *endPtr == L'\0' && cp >= 0x20 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                        if (cp <= 0xFFFF) {
+                            decoded.push_back(static_cast<wchar_t>(cp));
+                        } else {
+                            cp -= 0x10000;
+                            decoded.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
+                            decoded.push_back(static_cast<wchar_t>(0xDC00 + (cp & 0x3FF)));
+                        }
+                        i = semi;
+                        continue;
+                    }
+                }
+            }
         }
+        decoded.push_back(cleaned[i]);
     }
 
-    return TrimWhitespace(cleaned);
+    return TrimWhitespace(decoded);
 }
 
 struct ParsedIcsDateTime {
@@ -962,7 +1072,79 @@ bool ParseAsciiDigits(std::string const& s, size_t offset, size_t len, int& outV
     return true;
 }
 
-ParsedIcsDateTime ParseIcsDateTimeProperty(std::string const& propParams, std::string const& val) {
+bool ParseTzOffsetMinutes(std::string const& s, int& outOffsetMin) {
+    if (s.size() < 5) return false;
+    int sign = 1;
+    if (s[0] == '+') sign = 1;
+    else if (s[0] == '-') sign = -1;
+    else return false;
+    int hh = 0, mm = 0;
+    if (!ParseAsciiDigits(s, 1, 2, hh) || !ParseAsciiDigits(s, 3, 2, mm)) return false;
+    if (hh > 14 || mm > 59) return false;
+    outOffsetMin = sign * (hh * 60 + mm);
+    return true;
+}
+
+bool LookupTzidOffsetMinutes(std::string const& tzidUpper,
+                             std::unordered_map<std::string, int> const* vtzOffsets,
+                             int& outOffsetMin) {
+    if (tzidUpper.empty()) return false;
+    if (vtzOffsets) {
+        auto it = vtzOffsets->find(tzidUpper);
+        if (it != vtzOffsets->end()) {
+            outOffsetMin = it->second;
+            return true;
+        }
+    }
+    struct KnownTz { const char* name; int offsetMin; };
+    static const KnownTz kKnown[] = {
+        { "UTC", 0 }, { "GMT", 0 }, { "ETC/UTC", 0 }, { "ETC/GMT", 0 },
+        { "ASIA/HO_CHI_MINH", 420 }, { "ASIA/SAIGON", 420 }, { "ASIA/BANGKOK", 420 },
+        { "ASIA/JAKARTA", 420 }, { "SE ASIA STANDARD TIME", 420 },
+        { "ASIA/SINGAPORE", 480 }, { "ASIA/SHANGHAI", 480 }, { "ASIA/HONG_KONG", 480 },
+        { "ASIA/TAIPEI", 480 }, { "ASIA/TOKYO", 540 }, { "ASIA/SEOUL", 540 },
+        { "ASIA/KOLKATA", 330 }, { "ASIA/DUBAI", 240 },
+        { "EUROPE/LONDON", 0 }, { "EUROPE/PARIS", 60 }, { "EUROPE/BERLIN", 60 },
+        { "EUROPE/MOSCOW", 180 },
+        { "AMERICA/NEW_YORK", -300 }, { "EASTERN STANDARD TIME", -300 },
+        { "AMERICA/CHICAGO", -360 }, { "CENTRAL STANDARD TIME", -360 },
+        { "AMERICA/DENVER", -420 }, { "MOUNTAIN STANDARD TIME", -420 },
+        { "AMERICA/LOS_ANGELES", -480 }, { "PACIFIC STANDARD TIME", -480 },
+        { "AUSTRALIA/SYDNEY", 600 }, { "PACIFIC/AUCKLAND", 720 },
+    };
+    for (const auto& k : kKnown) {
+        if (tzidUpper == k.name) {
+            outOffsetMin = k.offsetMin;
+            return true;
+        }
+    }
+    return false;
+}
+
+int DaysInGregorianMonth(int year, int month) {
+    static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (month < 1 || month > 12) return 30;
+    if (month == 2 && ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0))) return 29;
+    return kDays[month - 1];
+}
+
+void ApplyMinutesDeltaToDateTime(int& year, int& month, int& day, int& hour, int& minute, int deltaMin) {
+    int totalMin = hour * 60 + minute + deltaMin;
+    while (totalMin >= 1440) {
+        totalMin -= 1440;
+        NextCalendarDay(year, month, day);
+    }
+    while (totalMin < 0) {
+        totalMin += 1440;
+        PrevCalendarDay(year, month, day);
+    }
+    hour = totalMin / 60;
+    minute = totalMin % 60;
+}
+
+ParsedIcsDateTime ParseIcsDateTimeProperty(std::string const& propParams,
+                                           std::string const& val,
+                                           std::unordered_map<std::string, int> const* vtzOffsets = nullptr) {
     ParsedIcsDateTime out;
     std::string s = val;
     while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ' || s.back() == '\t')) {
@@ -999,13 +1181,32 @@ ParsedIcsDateTime ParseIcsDateTimeProperty(std::string const& propParams, std::s
         out.isAllDay = false;
         bool isUtc = (s.back() == 'Z' || s.back() == 'z');
 
-        if (isUtc) {
+        int sourceOffsetMin = 0;
+        bool hasSourceTz = false;
+        if (!isUtc) {
+            size_t tzPos = propParams.find("TZID=");
+            if (tzPos != std::string::npos) {
+                size_t tzStart = tzPos + 5;
+                size_t tzEnd = propParams.find(';', tzStart);
+                if (tzEnd == std::string::npos) tzEnd = propParams.size();
+                std::string tzid = propParams.substr(tzStart, tzEnd - tzStart);
+                while (!tzid.empty() && (tzid.front() == '"' || tzid.front() == ' ')) tzid.erase(tzid.begin());
+                while (!tzid.empty() && (tzid.back() == '"' || tzid.back() == ' ')) tzid.pop_back();
+                hasSourceTz = LookupTzidOffsetMinutes(tzid, vtzOffsets, sourceOffsetMin);
+            }
+        }
+
+        if (isUtc || hasSourceTz) {
+            int utcY = out.year, utcM = out.month, utcD = out.day, utcH = out.hour, utcMin = out.minute;
+            if (hasSourceTz) {
+                ApplyMinutesDeltaToDateTime(utcY, utcM, utcD, utcH, utcMin, -sourceOffsetMin);
+            }
             SYSTEMTIME stUtc{};
-            stUtc.wYear = static_cast<WORD>(out.year);
-            stUtc.wMonth = static_cast<WORD>(out.month);
-            stUtc.wDay = static_cast<WORD>(out.day);
-            stUtc.wHour = static_cast<WORD>(out.hour);
-            stUtc.wMinute = static_cast<WORD>(out.minute);
+            stUtc.wYear = static_cast<WORD>(utcY);
+            stUtc.wMonth = static_cast<WORD>(utcM);
+            stUtc.wDay = static_cast<WORD>(utcD);
+            stUtc.wHour = static_cast<WORD>(utcH);
+            stUtc.wMinute = static_cast<WORD>(utcMin);
             SYSTEMTIME stLocal{};
             if (SystemTimeToTzSpecificLocalTime(nullptr, &stUtc, &stLocal)) {
                 out.year = stLocal.wYear;
@@ -1014,16 +1215,44 @@ ParsedIcsDateTime ParseIcsDateTimeProperty(std::string const& propParams, std::s
                 out.hour = stLocal.wHour;
                 out.minute = stLocal.wMinute;
             } else {
-                out.hour += 7;
-                if (out.hour >= 24) {
-                    out.hour -= 24;
-                    NextCalendarDay(out.year, out.month, out.day);
-                }
+                out.year = utcY; out.month = utcM; out.day = utcD; out.hour = utcH; out.minute = utcMin;
+                ApplyMinutesDeltaToDateTime(out.year, out.month, out.day, out.hour, out.minute, 420);
             }
         }
         out.valid = true;
     }
     return out;
+}
+
+int ParseIcsDurationMinutes(std::string const& dur) {
+    if (dur.empty()) return 0;
+    size_t i = 0;
+    if (dur[i] == '+') i++;
+    else if (dur[i] == '-') return 0;
+    if (i >= dur.size() || dur[i] != 'P') return 0;
+    i++;
+    bool inTime = false;
+    int totalMin = 0;
+    int num = 0;
+    bool hasNum = false;
+    for (; i < dur.size(); i++) {
+        char c = dur[i];
+        if (c == 'T') { inTime = true; continue; }
+        if (c >= '0' && c <= '9') {
+            num = std::min(num * 10 + (c - '0'), 1000000);
+            hasNum = true;
+            continue;
+        }
+        if (hasNum) {
+            if (!inTime && c == 'W') totalMin += num * 7 * 1440;
+            else if (!inTime && c == 'D') totalMin += num * 1440;
+            else if (inTime && c == 'H') totalMin += num * 60;
+            else if (inTime && c == 'M') totalMin += num;
+            num = 0;
+            hasNum = false;
+        }
+    }
+    return std::min(totalMin, 60 * 1440);
 }
 
 std::string ToUpperAscii(std::string s) {
@@ -1076,10 +1305,72 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
     int windowMinYear = currentYear - 1;
     int windowMaxYear = currentYear + 2;
 
+    // Pre-pass 1: collect VTIMEZONE offsets & RECURRENCE-ID overrides (by UID)
+    std::unordered_map<std::string, int> vtzOffsets;
+    std::unordered_map<std::string, std::unordered_set<int32_t>> recurrenceOverridesByUid;
+    {
+        bool inTz = false;
+        std::string curTzId;
+        bool inEvScan = false;
+        bool inAlarmScan = false;
+        std::string curUid;
+        int32_t curRecurrenceDateKey = 0;
+        for (const auto& line : lines) {
+            std::string trimmed = line;
+            while (!trimmed.empty() && (trimmed.back() == ' ' || trimmed.back() == '\t')) trimmed.pop_back();
+            std::string up = ToUpperAscii(trimmed);
+            if (up == "BEGIN:VTIMEZONE") { inTz = true; curTzId.clear(); continue; }
+            if (up == "END:VTIMEZONE") { inTz = false; curTzId.clear(); continue; }
+            if (inTz) {
+                size_t cp = trimmed.find(':');
+                if (cp != std::string::npos) {
+                    std::string pn = ToUpperAscii(trimmed.substr(0, cp));
+                    std::string pv = trimmed.substr(cp + 1);
+                    if (pn == "TZID") {
+                        curTzId = ToUpperAscii(pv);
+                    } else if (pn == "TZOFFSETTO" && !curTzId.empty()) {
+                        int offMin = 0;
+                        if (ParseTzOffsetMinutes(pv, offMin)) {
+                            vtzOffsets[curTzId] = offMin;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (up == "BEGIN:VEVENT") { inEvScan = true; inAlarmScan = false; curUid.clear(); curRecurrenceDateKey = 0; continue; }
+            if (up == "BEGIN:VALARM") { if (inEvScan) inAlarmScan = true; continue; }
+            if (up == "END:VALARM") { inAlarmScan = false; continue; }
+            if (up == "END:VEVENT") {
+                if (inEvScan && !curUid.empty() && curRecurrenceDateKey != 0) {
+                    recurrenceOverridesByUid[curUid].insert(curRecurrenceDateKey);
+                }
+                inEvScan = false; inAlarmScan = false;
+                continue;
+            }
+            if (!inEvScan || inAlarmScan) continue;
+            size_t cp = trimmed.find(':');
+            if (cp == std::string::npos) continue;
+            std::string pf = trimmed.substr(0, cp);
+            std::string pv = trimmed.substr(cp + 1);
+            std::string pn = pf, pp;
+            size_t sp = pf.find(';');
+            if (sp != std::string::npos) { pn = pf.substr(0, sp); pp = ToUpperAscii(pf.substr(sp + 1)); }
+            pn = ToUpperAscii(pn);
+            if (pn == "UID") curUid = pv;
+            else if (pn == "RECURRENCE-ID") {
+                ParsedIcsDateTime rdt = ParseIcsDateTimeProperty(pp, pv, &vtzOffsets);
+                if (rdt.valid) curRecurrenceDateKey = MakeDateKey(rdt.year, rdt.month, rdt.day);
+            }
+        }
+    }
+
     bool inEvent = false;
     bool inAlarm = false;
     ParsedIcsDateTime dtStart{};
     ParsedIcsDateTime dtEnd{};
+    int durationMinutes = 0;
+    std::string uidStr;
+    bool hasRecurrenceId = false;
     std::wstring summary;
     std::wstring description;
     std::wstring location;
@@ -1100,6 +1391,9 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
             inAlarm = false;
             dtStart = {};
             dtEnd = {};
+            durationMinutes = 0;
+            uidStr.clear();
+            hasRecurrenceId = false;
             summary.clear();
             description.clear();
             location.clear();
@@ -1122,6 +1416,17 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
         if (upperLine == "END:VEVENT") {
             if (inEvent && dtStart.valid && !isCancelled) {
                 parsedEventCount++;
+                if (!dtEnd.valid && durationMinutes > 0) {
+                    dtEnd = dtStart;
+                    ApplyMinutesDeltaToDateTime(dtEnd.year, dtEnd.month, dtEnd.day, dtEnd.hour, dtEnd.minute, durationMinutes);
+                    dtEnd.valid = true;
+                }
+                if (!hasRecurrenceId && !uidStr.empty()) {
+                    auto oit = recurrenceOverridesByUid.find(uidStr);
+                    if (oit != recurrenceOverridesByUid.end()) {
+                        for (int32_t ovKey : oit->second) exDates.insert(ovKey);
+                    }
+                }
                 GoogleCalendarEvent baseEv;
                 baseEv.isAllDay = dtStart.isAllDay;
                 baseEv.startHour = dtStart.hour;
@@ -1141,6 +1446,9 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
                     int maxCount = 0;
                     int32_t untilDateKey = 99991231;
                     uint8_t byDayMask = 0;
+                    struct OrdByDay { int nth; int wd; };
+                    std::vector<OrdByDay> monthlyByDays;
+                    std::vector<int> byMonthDays;
 
                     size_t pos = 0;
                     while (pos < rruleStr.size()) {
@@ -1160,7 +1468,7 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
                                 int cnt = 0;
                                 if (ParseAsciiDigits(v, 0, v.size(), cnt) && cnt >= 1) maxCount = cnt;
                             } else if (k == "UNTIL") {
-                                ParsedIcsDateTime udt = ParseIcsDateTimeProperty("", v);
+                                ParsedIcsDateTime udt = ParseIcsDateTimeProperty("", v, &vtzOffsets);
                                 if (udt.valid) {
                                     untilDateKey = MakeDateKey(udt.year, udt.month, udt.day);
                                 }
@@ -1173,13 +1481,44 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
                                     std::string dtok = v.substr(dpos, comma - dpos);
                                     if (dtok.size() >= 2) {
                                         std::string code = dtok.substr(dtok.size() - 2);
+                                        std::string ordStr = dtok.substr(0, dtok.size() - 2);
+                                        int nth = 0;
+                                        if (!ordStr.empty()) {
+                                            int sign = 1;
+                                            size_t oi = 0;
+                                            if (ordStr[0] == '-') { sign = -1; oi = 1; }
+                                            else if (ordStr[0] == '+') { oi = 1; }
+                                            int mag = 0;
+                                            if (oi < ordStr.size() && ParseAsciiDigits(ordStr, oi, ordStr.size() - oi, mag)) {
+                                                nth = sign * mag;
+                                            }
+                                        }
                                         for (int wd = 0; wd < 7; wd++) {
                                             if (code == kDayCodes[wd]) {
                                                 byDayMask |= static_cast<uint8_t>(1u << wd);
+                                                monthlyByDays.push_back({ nth, wd });
                                             }
                                         }
                                     }
                                     dpos = comma + 1;
+                                }
+                            } else if (k == "BYMONTHDAY") {
+                                size_t mpos = 0;
+                                while (mpos < v.size()) {
+                                    size_t comma = v.find(',', mpos);
+                                    if (comma == std::string::npos) comma = v.size();
+                                    std::string mtok = v.substr(mpos, comma - mpos);
+                                    if (!mtok.empty()) {
+                                        int sign = 1;
+                                        size_t mi = 0;
+                                        if (mtok[0] == '-') { sign = -1; mi = 1; }
+                                        else if (mtok[0] == '+') { mi = 1; }
+                                        int md = 0;
+                                        if (mi < mtok.size() && ParseAsciiDigits(mtok, mi, mtok.size() - mi, md) && md >= 1 && md <= 31) {
+                                            byMonthDays.push_back(sign * md);
+                                        }
+                                    }
+                                    mpos = comma + 1;
                                 }
                             }
                         }
@@ -1203,10 +1542,17 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
                         int startJdn = CalculateJDN(dtStart.day, dtStart.month, dtStart.year);
                         int maxJdn = CalculateJDN(31, 12, windowMaxYear);
                         int curJdn = startJdn;
-                        if (maxCount == 0 && dtStart.year < windowMinYear) {
+                        if (dtStart.year < windowMinYear) {
                             int minJdn = CalculateJDN(1, 1, windowMinYear);
                             int skipSteps = (minJdn - startJdn) / interval;
-                            if (skipSteps > 0) curJdn += skipSteps * interval;
+                            if (skipSteps > 0) {
+                                if (maxCount > 0) {
+                                    if (skipSteps >= maxCount) curJdn = maxJdn + 1;
+                                    else { emittedTotal += skipSteps; curJdn += skipSteps * interval; }
+                                } else {
+                                    curJdn += skipSteps * interval;
+                                }
+                            }
                         }
                         for (int iter = 0; iter < 4000 && curJdn <= maxJdn; iter++, curJdn += interval) {
                             int y, m, d;
@@ -1253,21 +1599,56 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
                         }
                     } else if (freq == "MONTHLY") {
                         int totalMonths = dtStart.year * 12 + (dtStart.month - 1);
+                        int32_t startKey = MakeDateKey(dtStart.year, dtStart.month, dtStart.day);
                         if (maxCount == 0 && dtStart.year < windowMinYear) {
                             int minMonths = windowMinYear * 12;
                             int skipSteps = (minMonths - totalMonths) / interval;
                             if (skipSteps > 0) totalMonths += skipSteps * interval;
                         }
-                        for (int iter = 0; iter < 2400; iter++, totalMonths += interval) {
+                        bool done = false;
+                        for (int iter = 0; iter < 2400 && !done; iter++, totalMonths += interval) {
                             int y = totalMonths / 12;
                             int m = (totalMonths % 12) + 1;
                             if (y > windowMaxYear) break;
-                            if (!IsValidDate(y, m, dtStart.day)) continue;
-                            int32_t k = MakeDateKey(y, m, dtStart.day);
-                            if (k > stopKey) break;
-                            emitOccurrence(y, m, dtStart.day);
-                            emittedTotal++;
-                            if (maxCount > 0 && emittedTotal >= maxCount) break;
+                            int dim = DaysInGregorianMonth(y, m);
+                            std::vector<int> daysToEmit;
+                            if (!monthlyByDays.empty()) {
+                                for (const auto& obd : monthlyByDays) {
+                                    if (obd.nth > 0) {
+                                        int firstWd = ((CalculateJDN(1, m, y) % 7) + 7) % 7;
+                                        int day = 1 + ((obd.wd - firstWd + 7) % 7) + (obd.nth - 1) * 7;
+                                        if (day >= 1 && day <= dim) daysToEmit.push_back(day);
+                                    } else if (obd.nth < 0) {
+                                        int lastWd = ((CalculateJDN(dim, m, y) % 7) + 7) % 7;
+                                        int day = dim - ((lastWd - obd.wd + 7) % 7) + (obd.nth + 1) * 7;
+                                        if (day >= 1 && day <= dim) daysToEmit.push_back(day);
+                                    } else {
+                                        int firstWd = ((CalculateJDN(1, m, y) % 7) + 7) % 7;
+                                        for (int day = 1 + ((obd.wd - firstWd + 7) % 7); day <= dim; day += 7) {
+                                            daysToEmit.push_back(day);
+                                        }
+                                    }
+                                }
+                                std::sort(daysToEmit.begin(), daysToEmit.end());
+                                daysToEmit.erase(std::unique(daysToEmit.begin(), daysToEmit.end()), daysToEmit.end());
+                            } else if (!byMonthDays.empty()) {
+                                for (int md : byMonthDays) {
+                                    int day = (md > 0) ? md : (dim + 1 + md);
+                                    if (day >= 1 && day <= dim) daysToEmit.push_back(day);
+                                }
+                                std::sort(daysToEmit.begin(), daysToEmit.end());
+                                daysToEmit.erase(std::unique(daysToEmit.begin(), daysToEmit.end()), daysToEmit.end());
+                            } else if (IsValidDate(y, m, dtStart.day)) {
+                                daysToEmit.push_back(dtStart.day);
+                            }
+                            for (int d : daysToEmit) {
+                                int32_t k = MakeDateKey(y, m, d);
+                                if (k < startKey) continue;
+                                if (k > stopKey) { done = true; break; }
+                                emitOccurrence(y, m, d);
+                                emittedTotal++;
+                                if (maxCount > 0 && emittedTotal >= maxCount) { done = true; break; }
+                            }
                         }
                     } else if (freq == "YEARLY") {
                         int y = dtStart.year;
@@ -1337,9 +1718,15 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
         propName = ToUpperAscii(propName);
 
         if (propName == "DTSTART") {
-            dtStart = ParseIcsDateTimeProperty(propParams, propVal);
+            dtStart = ParseIcsDateTimeProperty(propParams, propVal, &vtzOffsets);
         } else if (propName == "DTEND") {
-            dtEnd = ParseIcsDateTimeProperty(propParams, propVal);
+            dtEnd = ParseIcsDateTimeProperty(propParams, propVal, &vtzOffsets);
+        } else if (propName == "DURATION") {
+            durationMinutes = ParseIcsDurationMinutes(ToUpperAscii(propVal));
+        } else if (propName == "UID") {
+            uidStr = propVal;
+        } else if (propName == "RECURRENCE-ID") {
+            hasRecurrenceId = true;
         } else if (propName == "SUMMARY") {
             summary = UnescapeIcsText(Utf8ToWide(propVal));
         } else if (propName == "DESCRIPTION") {
@@ -1357,7 +1744,7 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
             while (epos < propVal.size()) {
                 size_t comma = propVal.find(',', epos);
                 if (comma == std::string::npos) comma = propVal.size();
-                ParsedIcsDateTime exDt = ParseIcsDateTimeProperty(propParams, propVal.substr(epos, comma - epos));
+                ParsedIcsDateTime exDt = ParseIcsDateTimeProperty(propParams, propVal.substr(epos, comma - epos), &vtzOffsets);
                 if (exDt.valid) {
                     exDates.insert(MakeDateKey(exDt.year, exDt.month, exDt.day));
                 }
@@ -1384,29 +1771,6 @@ std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> ParseIcsContent(st
 
     if (outTotalEvents) *outTotalEvents = parsedEventCount;
     return result;
-}
-
-std::string DownloadViaUrlMonFallback(std::wstring const& url) {
-    WCHAR cacheFilePath[MAX_PATH]{};
-    HRESULT hr = URLDownloadToCacheFileW(nullptr, url.c_str(), cacheFilePath, ARRAYSIZE(cacheFilePath), 0, nullptr);
-    if (SUCCEEDED(hr) && cacheFilePath[0] != L'\0') {
-        HANDLE hFile = CreateFileW(cacheFilePath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hFile != INVALID_HANDLE_VALUE) {
-            DWORD fileSize = GetFileSize(hFile, nullptr);
-            if (fileSize > 0 && fileSize <= 10 * 1024 * 1024) {
-                std::string content(fileSize, '\0');
-                DWORD bytesRead = 0;
-                if (ReadFile(hFile, content.data(), fileSize, &bytesRead, nullptr) && bytesRead > 0) {
-                    CloseHandle(hFile);
-                    content.resize(bytesRead);
-                    return content;
-                }
-            }
-            CloseHandle(hFile);
-        }
-    }
-    return {};
 }
 
 struct ActiveHttpGuard {
@@ -1445,7 +1809,7 @@ void AbortActiveHttpRequests() {
 std::string DownloadHttpsUrl(std::wstring const& rawUrl) {
     if (g_shuttingDown) return {};
     std::wstring url = CleanIcsUrl(rawUrl);
-    if (url.empty()) return {};
+    if (url.size() < 9 || _wcsnicmp(url.c_str(), L"https://", 8) != 0) return {};
 
     std::wstring fetchUrl = url;
     WCHAR cacheBuster[64]{};
@@ -1464,13 +1828,16 @@ std::string DownloadHttpsUrl(std::wstring const& rawUrl) {
     urlComp.dwUrlPathLength = ARRAYSIZE(urlPath);
 
     std::string responseBody;
-    if (!g_shuttingDown && WinHttpCrackUrl(fetchUrl.c_str(), static_cast<DWORD>(fetchUrl.size()), 0, &urlComp)) {
-        HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Windhawk-Lunar-Calendar/0.2.0",
+    if (!g_shuttingDown &&
+        WinHttpCrackUrl(fetchUrl.c_str(), static_cast<DWORD>(fetchUrl.size()), 0, &urlComp) &&
+        urlComp.nScheme == INTERNET_SCHEME_HTTPS &&
+        hostName[0] != L'\0') {
+        HINTERNET hSession = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Windhawk-Lunar-Calendar/0.2.7",
                                          WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                                          WINHTTP_NO_PROXY_NAME,
                                          WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) {
-            hSession = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Windhawk-Lunar-Calendar/0.2.0",
+            hSession = WinHttpOpen(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) Windhawk-Lunar-Calendar/0.2.7",
                                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                                    WINHTTP_NO_PROXY_NAME,
                                    WINHTTP_NO_PROXY_BYPASS, 0);
@@ -1487,8 +1854,7 @@ std::string DownloadHttpsUrl(std::wstring const& rawUrl) {
                 HINTERNET hConnect = WinHttpConnect(hSession, hostName, urlComp.nPort, 0);
                 if (hConnect) {
                     ActiveHttpGuard connectGuard(&g_activeHttpConnect, hConnect);
-                    DWORD flags = (urlComp.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-                    flags |= WINHTTP_FLAG_REFRESH;
+                    DWORD flags = WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH;
 
                     if (!g_shuttingDown) {
                         HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", urlPath,
@@ -1510,16 +1876,23 @@ std::string DownloadHttpsUrl(std::wstring const& rawUrl) {
                                                     &statusCode, &statusSize, WINHTTP_NO_HEADER_INDEX);
 
                                 if (statusCode == 200) {
+                                    constexpr size_t kMaxIcsBytes = 10 * 1024 * 1024;
+                                    constexpr DWORD kChunkCap = 64 * 1024;
+                                    std::vector<char> buffer(kChunkCap);
                                     DWORD dwSize = 0;
                                     while (!g_shuttingDown && WinHttpQueryDataAvailable(hRequest, &dwSize) && dwSize > 0) {
-                                        std::vector<char> buffer(dwSize);
+                                        DWORD toRead = std::min<DWORD>(dwSize, kChunkCap);
+                                        if (responseBody.size() + toRead > kMaxIcsBytes) {
+                                            toRead = static_cast<DWORD>(kMaxIcsBytes - responseBody.size());
+                                        }
+                                        if (toRead == 0) break;
                                         DWORD dwDownloaded = 0;
-                                        if (WinHttpReadData(hRequest, buffer.data(), dwSize, &dwDownloaded) && dwDownloaded > 0) {
+                                        if (WinHttpReadData(hRequest, buffer.data(), toRead, &dwDownloaded) && dwDownloaded > 0) {
                                             responseBody.append(buffer.data(), dwDownloaded);
                                         } else {
                                             break;
                                         }
-                                        if (responseBody.size() > 10 * 1024 * 1024) break;
+                                        if (responseBody.size() >= kMaxIcsBytes) break;
                                     }
                                 }
                             }
@@ -1527,13 +1900,6 @@ std::string DownloadHttpsUrl(std::wstring const& rawUrl) {
                     }
                 }
             }
-        }
-    }
-
-    if (!g_shuttingDown && responseBody.find("BEGIN:VCALENDAR") == std::string::npos) {
-        std::string fallbackBody = DownloadViaUrlMonFallback(fetchUrl);
-        if (fallbackBody.find("BEGIN:VCALENDAR") != std::string::npos) {
-            responseBody = std::move(fallbackBody);
         }
     }
 
@@ -1626,21 +1992,34 @@ void TriggerGoogleCalendarSyncIfNeeded(bool forceSync = false) {
     }
     g_syncWorkerThread.reset();
 
-    g_syncWorkerThread.emplace([rawUrls]() {
+    g_syncWorkerThread.emplace([rawUrls, refreshIntervalMs, forceSync]() {
         try {
             uint64_t urlHash = ComputeIcsUrlHash(rawUrls);
             std::unordered_map<int32_t, std::vector<GoogleCalendarEvent>> mergedEvents;
             std::string combinedRawIcs;
             size_t totalEventsCount = 0;
             bool downloadedFromNetwork = false;
+            bool loadedFromCache = false;
+
+            // Flyout processes prefer fresh DPAPI cache written by explorer.exe to avoid 3x redundant downloads
+            if (g_target != Target::Explorer && !forceSync && !g_shuttingDown) {
+                ULONGLONG cacheAgeMs = UINT64_MAX;
+                std::string cachedIcs = LoadIcsFromSharedCache(urlHash, &cacheAgeMs);
+                if (!cachedIcs.empty() && cacheAgeMs < refreshIntervalMs) {
+                    loadedFromCache = true;
+                    size_t evCount = 0;
+                    mergedEvents = ParseIcsContent(cachedIcs, &evCount);
+                    totalEventsCount = evCount;
+                }
+            }
 
             size_t start = 0;
-            while (start < rawUrls.size() && !g_shuttingDown) {
+            while (!loadedFromCache && start < rawUrls.size() && !g_shuttingDown) {
                 size_t end = rawUrls.find_first_of(L";\r\n", start);
                 if (end == std::wstring::npos) end = rawUrls.size();
 
                 std::wstring singleUrl = CleanIcsUrl(rawUrls.substr(start, end - start));
-                if (!singleUrl.empty() && _wcsnicmp(singleUrl.c_str(), L"http", 4) == 0) {
+                if (singleUrl.size() >= 9 && _wcsnicmp(singleUrl.c_str(), L"https://", 8) == 0) {
                     std::string rawIcs = DownloadHttpsUrl(singleUrl);
                     if (rawIcs.find("BEGIN:VCALENDAR") != std::string::npos && !g_shuttingDown) {
                         downloadedFromNetwork = true;
@@ -1663,8 +2042,7 @@ void TriggerGoogleCalendarSyncIfNeeded(bool forceSync = false) {
                 SaveIcsToSharedCache(combinedRawIcs, urlHash);
             }
 
-            bool loadedFromCache = false;
-            if (!downloadedFromNetwork && !g_shuttingDown) {
+            if (!downloadedFromNetwork && !loadedFromCache && !g_shuttingDown) {
                 std::string cachedIcs = LoadIcsFromSharedCache(urlHash);
                 if (!cachedIcs.empty()) {
                     loadedFromCache = true;
@@ -1862,7 +2240,7 @@ std::wstring FormatGoogleEventsForTooltip(int32_t todayKey, ModSettings const& s
             }
 
             std::wstring summaryShort = DisplayEventSummary(ev.summary, vi);
-            if (summaryShort.size() > 32) summaryShort = summaryShort.substr(0, 32) + L"...";
+            if (summaryShort.size() > 32) summaryShort = TruncateUtf16Safe(summaryShort, 32) + L"...";
 
             out += L"\r\n   • [";
             out += timePrefix;
@@ -1873,7 +2251,7 @@ std::wstring FormatGoogleEventsForTooltip(int32_t todayKey, ModSettings const& s
                 std::wstring desc = ev.description;
                 size_t nl = desc.find(L'\n');
                 if (nl != std::wstring::npos) desc = desc.substr(0, nl);
-                if (desc.size() > 36) desc = desc.substr(0, 36) + L"...";
+                if (desc.size() > 36) desc = TruncateUtf16Safe(desc, 36) + L"...";
                 out += L"\r\n     └ 📝 " + desc;
             }
             count++;
@@ -1889,7 +2267,7 @@ std::wstring FormatGoogleEventsForTooltip(int32_t todayKey, ModSettings const& s
             _snwprintf_s(datePrefix, _TRUNCATE, L"%02d/%02d", d, m);
 
             std::wstring summaryShort = DisplayEventSummary(ev.summary, vi);
-            if (summaryShort.size() > 30) summaryShort = summaryShort.substr(0, 30) + L"...";
+            if (summaryShort.size() > 30) summaryShort = TruncateUtf16Safe(summaryShort, 30) + L"...";
 
             out += L"\r\n   • [";
             out += datePrefix;
@@ -2508,14 +2886,17 @@ ComputedHoroscope ComputeHoroscopeForDate(int sYear, int sMonth, int sDay, bool 
         { L"Bế",    L"Đắp đê, tu bổ, cất giữ tài vật, lập kế hoạch",   L"Khai trương, xuất hành xa",
                     L"Maintenance, saving assets, planning",           L"Grand openings, long journeys" },
     };
-    int trucIdx = (chiDayIdx - chiMonthIdx + 12) % 12;
-    info.trucName = kTruc[trucIdx].name;
-    info.goodFor = PickText(vi, kTruc[trucIdx].goodVi, kTruc[trucIdx].goodEn);
-    info.badFor = PickText(vi, kTruc[trucIdx].badVi, kTruc[trucIdx].badEn);
-
     SolarTermInfo stInfo = EvaluateSolarTerm(sDay, sMonth, sYear, vi);
     info.tietKhiName = stInfo.name;
     info.isFirstDayOfTietKhi = stInfo.isTransitionDay;
+
+    // 12 Trực (Thập Nhị Kiến Trừ) follows Solar Term month branch (Lập Xuân = Dần [2], Kinh Trập = Mão [3], ...)
+    int solarMonthOffset = ((stInfo.index - 21 + 24) % 24) / 2;
+    int chiSolarMonthIdx = (solarMonthOffset + 2) % 12;
+    int trucIdx = (chiDayIdx - chiSolarMonthIdx + 12) % 12;
+    info.trucName = kTruc[trucIdx].name;
+    info.goodFor = PickText(vi, kTruc[trucIdx].goodVi, kTruc[trucIdx].goodEn);
+    info.badFor = PickText(vi, kTruc[trucIdx].badVi, kTruc[trucIdx].badEn);
 
     struct GioSplit { PCWSTR full; PCWSTR line1; PCWSTR line2; };
     static const GioSplit kGioHoangDao[6] = {
@@ -2620,88 +3001,38 @@ std::wstring FormatTooltipHoroscope(ModSettings const& settings) {
                         h.personalMatch.compactTooltipLine2;
     }
 
-    WCHAR buffer[3500]{};
+    std::wstring out;
+    out.reserve(1024);
+    out += L"──────────────────────────\r\n";
+    out += lunarHeader;
+    out += holidayLine;
+    out += googleEventsBlock;
+    out += L"\r\n──────────────────────────\r\n";
     if (vi) {
-        _snwprintf_s(
-            buffer, _TRUNCATE,
-            L"──────────────────────────\r\n"
-            L"%s%s%s\r\n"
-            L"──────────────────────────\r\n"
-            L"🐉 Bát tự: Giờ %s • Ngày %s\r\n"
-            L"   └ Tháng %s • Năm %s\r\n"
-            L"☯ Mệnh: %s\r\n"
-            L"%s Sao: %s (%s)\r\n"
-            L"📌 Trực: %s  •  🌿 Tiết: %s\r\n"
-            L"⏰ Giờ Hoàng Đạo:\r\n"
-            L"   • %s\r\n"
-            L"   • %s\r\n"
-            L"✅ Nên: %s\r\n"
-            L"⛔ Kỵ: %s\r\n"
-            L"🧭 Tuổi xung: %s\r\n"
-            L"✨ Xuất hành: %s (Hỷ) • %s (Tài)%s",
-            lunarHeader,
-            holidayLine.c_str(),
-            googleEventsBlock.c_str(),
-            h.hourCanChi.c_str(),
-            h.dayCanChi.c_str(),
-            h.monthCanChi.c_str(),
-            h.yearCanChi.c_str(),
-            h.napAmStr,
-            h.isHoangDao ? L"🌟" : L"⚪",
-            h.starName,
-            h.isHoangDao ? L"Tốt" : L"Hắc Đạo",
-            h.trucName,
-            h.tietKhiName,
-            h.gioHoangDaoLine1,
-            h.gioHoangDaoLine2,
-            h.goodFor,
-            h.badFor,
-            h.tuoiXung.c_str(),
-            h.huongHyThan,
-            h.huongTaiThan,
-            personalBlock.c_str());
+        out += L"🐉 Bát tự: Giờ " + h.hourCanChi + L" • Ngày " + h.dayCanChi + L"\r\n";
+        out += L"   └ Tháng " + h.monthCanChi + L" • Năm " + h.yearCanChi + L"\r\n";
+        out += std::wstring(L"☯ Mệnh: ") + h.napAmStr + L"\r\n";
+        out += std::wstring(h.isHoangDao ? L"🌟" : L"⚪") + L" Sao: " + h.starName + (h.isHoangDao ? L" (Tốt)\r\n" : L" (Hắc Đạo)\r\n");
+        out += std::wstring(L"📌 Trực: ") + h.trucName + L"  •  🌿 Tiết: " + h.tietKhiName + L"\r\n";
+        out += L"⏰ Giờ Hoàng Đạo:\r\n   • " + std::wstring(h.gioHoangDaoLine1) + L"\r\n   • " + h.gioHoangDaoLine2 + L"\r\n";
+        out += std::wstring(L"✅ Nên: ") + h.goodFor + L"\r\n";
+        out += std::wstring(L"⛔ Kỵ: ") + h.badFor + L"\r\n";
+        out += L"🧭 Tuổi xung: " + h.tuoiXung + L"\r\n";
+        out += std::wstring(L"✨ Xuất hành: ") + h.huongHyThan + L" (Hỷ) • " + h.huongTaiThan + L" (Tài)" + personalBlock;
     } else {
-        _snwprintf_s(
-            buffer, _TRUNCATE,
-            L"──────────────────────────\r\n"
-            L"%s%s%s\r\n"
-            L"──────────────────────────\r\n"
-            L"🐉 Pillars: Hour %s • Day %s\r\n"
-            L"   └ Month %s • Year %s\r\n"
-            L"☯ Element: %s\r\n"
-            L"%s Star: %s (%s)\r\n"
-            L"📌 Officer: %s  •  🌿 Term: %s\r\n"
-            L"⏰ Auspicious Hours:\r\n"
-            L"   • %s\r\n"
-            L"   • %s\r\n"
-            L"✅ Good: %s\r\n"
-            L"⛔ Avoid: %s\r\n"
-            L"🧭 Clash: %s\r\n"
-            L"✨ Directions: %s (Joy) • %s (Wealth)%s",
-            lunarHeader,
-            holidayLine.c_str(),
-            googleEventsBlock.c_str(),
-            h.hourCanChi.c_str(),
-            h.dayCanChi.c_str(),
-            h.monthCanChi.c_str(),
-            h.yearCanChi.c_str(),
-            h.napAmStr,
-            h.isHoangDao ? L"🌟" : L"⚪",
-            h.starName,
-            h.isHoangDao ? L"Good" : L"Inauspicious",
-            h.trucName,
-            h.tietKhiName,
-            h.gioHoangDaoLine1,
-            h.gioHoangDaoLine2,
-            h.goodFor,
-            h.badFor,
-            h.tuoiXung.c_str(),
-            h.huongHyThan,
-            h.huongTaiThan,
-            personalBlock.c_str());
+        out += L"🐉 Pillars: Hour " + h.hourCanChi + L" • Day " + h.dayCanChi + L"\r\n";
+        out += L"   └ Month " + h.monthCanChi + L" • Year " + h.yearCanChi + L"\r\n";
+        out += std::wstring(L"☯ Element: ") + h.napAmStr + L"\r\n";
+        out += std::wstring(h.isHoangDao ? L"🌟" : L"⚪") + L" Star: " + h.starName + (h.isHoangDao ? L" (Good)\r\n" : L" (Inauspicious)\r\n");
+        out += std::wstring(L"📌 Officer: ") + h.trucName + L"  •  🌿 Term: " + h.tietKhiName + L"\r\n";
+        out += L"⏰ Auspicious Hours:\r\n   • " + std::wstring(h.gioHoangDaoLine1) + L"\r\n   • " + h.gioHoangDaoLine2 + L"\r\n";
+        out += std::wstring(L"✅ Good: ") + h.goodFor + L"\r\n";
+        out += std::wstring(L"⛔ Avoid: ") + h.badFor + L"\r\n";
+        out += L"🧭 Clash: " + h.tuoiXung + L"\r\n";
+        out += std::wstring(L"✨ Directions: ") + h.huongHyThan + L" (Joy) • " + h.huongTaiThan + L" (Wealth)" + personalBlock;
     }
 
-    return buffer;
+    return out;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -2804,6 +3135,8 @@ struct TranslatedLabelState {
 thread_local std::unordered_map<void*, TranslatedLabelState> t_translatedLabels;
 thread_local winrt::weak_ref<wuxc::TextBlock> t_monthYearBannerTb{nullptr};
 thread_local winrt::weak_ref<wuxc::Button> t_monthYearHeaderBtn{nullptr};
+thread_local std::wstring t_monthYearBannerSavedText;
+thread_local std::wstring t_monthYearBannerAppliedText;
 thread_local int t_lastKnownCalendarYear = 0;
 
 struct HiddenCalendarChild {
@@ -2816,8 +3149,11 @@ struct HoroscopePageControls {
     winrt::weak_ref<wuxc::Panel> hostPanel{nullptr};
     winrt::weak_ref<wux::UIElement> calendarSlot{nullptr};
     winrt::weak_ref<wux::FrameworkElement> pageRoot{nullptr};
+    winrt::weak_ref<wux::UIElement> backClickTarget{nullptr};
+    wf::IInspectable backClickHandler{nullptr};
     std::vector<HiddenCalendarChild> hiddenChildren;
     int32_t renderedKey = 0;
+    bool renderedIsLightTheme = false;
 };
 
 thread_local HoroscopePageControls t_horoscopePage;
@@ -2886,6 +3222,13 @@ void EnsureDualLineSpacing(wuxc::CalendarViewDayItem const& item,
                 lunarTransform.Y(targetLunarShift);
                 lunarOut.RenderTransform(lunarTransform);
             }
+        } else {
+            if (std::abs(currentSolarShift) > 0.2) {
+                solarOut.RenderTransform(nullptr);
+            }
+            if (std::abs(currentLunarShift) > 0.2) {
+                lunarOut.RenderTransform(nullptr);
+            }
         }
     } catch (...) {}
 }
@@ -2920,6 +3263,8 @@ struct DayCell {
     wuxm::Brush normalForeground{nullptr};
 
     int32_t key = 0;
+    uint32_t appliedSettingsGen = 0;
+    uint32_t appliedIcsGen = 0;
     int64_t dateChangedToken = 0;
     wf::IInspectable pointerPressedHandler{nullptr};
     bool busy = false;
@@ -2936,7 +3281,7 @@ thread_local std::unordered_map<void*, std::unique_ptr<DayCell>> t_cells;
 thread_local std::vector<TrackedDayItem> t_dayItems;
 thread_local std::unordered_map<void*, winrt::weak_ref<wuxc::CalendarViewDayItem>> t_labelOwners;
 
-void ApplyToDayItem(wuxc::CalendarViewDayItem const& item);
+void ApplyToDayItem(wuxc::CalendarViewDayItem const& item, ModSettings const* settingsOpt = nullptr);
 
 void* CellId(wuxc::CalendarViewDayItem const& item) {
     return winrt::get_abi(item);
@@ -3151,6 +3496,7 @@ void RestoreControlForeground(wuxc::Control const& ctrl, ColorState& state) {
 }
 
 void OnLabelTextChanged(wux::DependencyObject const& sender) {
+    if (g_shuttingDown) return;
     auto it = t_labelOwners.find(winrt::get_abi(sender));
     if (it == t_labelOwners.end()) return;
     if (auto item = it->second.get()) {
@@ -3160,25 +3506,12 @@ void OnLabelTextChanged(wux::DependencyObject const& sender) {
 }
 
 void RequestOpenHoroscopeForDateKey(int32_t key) {
+    if (g_shuttingDown) return;
     ModSettings settings = GetSettings();
     if (!settings.enableCalendarFlyout || !settings.enableHoroscopePage) return;
-    if (g_shuttingDown) return;
     if (key != 0 && !IsValidDate(key / 10000, (key / 100) % 100, key % 100)) return;
 
     t_selectedHoroscopeKey = key;
-
-    try {
-        auto dq = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
-        if (dq) {
-            dq.TryEnqueue([]() {
-                if (!g_shuttingDown) {
-                    UpdateHoroscopePageOnCurrentThread();
-                }
-            });
-            return;
-        }
-    } catch (...) {}
-
     UpdateHoroscopePageOnCurrentThread();
 }
 
@@ -3186,9 +3519,15 @@ bool IsOwnLunarCellText(std::wstring const& text) {
     return !text.empty() && text.find(L'/') != std::wstring::npos;
 }
 
-void ApplyToDayItem(wuxc::CalendarViewDayItem const& item) {
-    ModSettings settings = GetSettings();
-    if (!settings.enableCalendarFlyout || !item) return;
+void ApplyToDayItem(wuxc::CalendarViewDayItem const& item, ModSettings const* settingsOpt) {
+    if (g_shuttingDown || !item) return;
+    ModSettings ownedSettings;
+    if (!settingsOpt) {
+        ownedSettings = GetSettings();
+        settingsOpt = &ownedSettings;
+    }
+    ModSettings const& settings = *settingsOpt;
+    if (!settings.enableCalendarFlyout) return;
 
     int32_t key = DateKeyFromDateTime(item.Date());
     if (!key) return;
@@ -3198,10 +3537,27 @@ void ApplyToDayItem(wuxc::CalendarViewDayItem const& item) {
     cell.busy = true;
     struct BusyGuard { bool& busy; ~BusyGuard() { busy = false; } } guard{cell.busy};
 
+    uint32_t curSettingsGen = g_settingsGeneration.load(std::memory_order_acquire);
+    uint32_t curIcsGen = g_icsDataGeneration.load(std::memory_order_acquire);
+
+    if (cell.key == key &&
+        cell.appliedSettingsGen == curSettingsGen &&
+        cell.appliedIcsGen == curIcsGen &&
+        cell.dateChangedToken != 0 &&
+        cell.pointerPressedHandler) {
+        auto existingLunar = cell.lunarLabel.get();
+        auto existingSolar = cell.solarLabel.get();
+        if (existingLunar && !cell.appliedText.empty() && ElementText(existingLunar) == cell.appliedText &&
+            (!existingSolar || cell.appliedSolarText.empty() || ElementText(existingSolar) == cell.appliedSolarText)) {
+            return;
+        }
+    }
+
     if (cell.key != key) {
         cell.key = key;
         cell.appliedText.clear();
         cell.appliedSolarText.clear();
+        cell.appliedSettingsGen = 0;
         if (!cell.createdByMod) {
             cell.savedText.clear();
             cell.hasSavedText = false;
@@ -3213,6 +3569,7 @@ void ApplyToDayItem(wuxc::CalendarViewDayItem const& item) {
             cell.dateChangedToken = item.RegisterPropertyChangedCallback(
                 wuxc::CalendarViewDayItem::DateProperty(),
                 [](wux::DependencyObject const& sender, wux::DependencyProperty const&) {
+                    if (g_shuttingDown) return;
                     if (auto dayItem = sender.try_as<wuxc::CalendarViewDayItem>()) {
                         ApplyToDayItem(dayItem);
                         UpdateHeaderLabelOnCurrentThread();
@@ -3363,7 +3720,17 @@ void ApplyToDayItem(wuxc::CalendarViewDayItem const& item) {
             t_applyWrote = true;
         } catch (...) {}
     }
+    if (cell.createdByMod) {
+        try {
+            double targetFont = (desired.size() >= 6) ? 9.0 : 10.0;
+            if (std::abs(lunarLabel.FontSize() - targetFont) > 0.1) {
+                lunarLabel.FontSize(targetFont);
+            }
+        } catch (...) {}
+    }
     cell.appliedText = desired;
+    cell.appliedSettingsGen = curSettingsGen;
+    cell.appliedIcsGen = curIcsGen;
 
     EnsureDualLineSpacing(item, solarLabel, lunarLabel, cell.createdByMod || cell.savedText.empty());
 
@@ -3420,13 +3787,33 @@ void ApplyToDayItem(wuxc::CalendarViewDayItem const& item) {
 std::wstring XmlEscape(std::wstring const& s) {
     std::wstring out;
     out.reserve(s.size() + 16);
-    for (wchar_t c : s) {
+    if (!s.empty() && s.front() == L'{') {
+        out += L"{}";
+    }
+    for (size_t i = 0; i < s.size(); i++) {
+        wchar_t c = s[i];
+        // Drop unpaired UTF-16 surrogates (invalid in XML 1.0)
+        if (c >= 0xD800 && c <= 0xDBFF) {
+            if (i + 1 < s.size() && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) {
+                out.push_back(c);
+                out.push_back(s[++i]);
+            }
+            continue;
+        }
+        if (c >= 0xDC00 && c <= 0xDFFF) continue;
+        // Strip XML 1.0 illegal control characters & non-characters
+        if ((c < 0x20 && c != L'\t' && c != L'\n' && c != L'\r') || c == 0xFFFE || c == 0xFFFF) {
+            continue;
+        }
         switch (c) {
             case L'&':  out += L"&amp;"; break;
             case L'<':  out += L"&lt;"; break;
             case L'>':  out += L"&gt;"; break;
             case L'"':  out += L"&quot;"; break;
             case L'\'': out += L"&apos;"; break;
+            case L'\n': out += L"&#xA;"; break;
+            case L'\r': out += L"&#xD;"; break;
+            case L'\t': out += L"&#x9;"; break;
             default:    out.push_back(c); break;
         }
     }
@@ -3461,15 +3848,16 @@ bool DetectPanelLightTheme(wuxc::Panel const& panel) {
     return IsLightSystemThemeFallback();
 }
 
-wux::FrameworkElement BuildModernHoroscopeCardView(int32_t key, bool vi, bool isLightTheme) {
+wux::FrameworkElement BuildModernHoroscopeCardView(int32_t key, bool vi, bool isLightTheme, double maxCardHeight = 460.0) {
     int sYear = key / 10000;
     int sMonth = (key / 100) % 100;
     int sDay = key % 100;
 
     SYSTEMTIME stNow{};
     GetLocalTime(&stNow);
+    bool isToday = (sYear == stNow.wYear && sMonth == stNow.wMonth && sDay == stNow.wDay);
 
-    ComputedHoroscope h = ComputeHoroscopeForDate(sYear, sMonth, sDay, vi, stNow.wHour);
+    ComputedHoroscope h = ComputeHoroscopeForDate(sYear, sMonth, sDay, vi, isToday ? stNow.wHour : 0);
     int monthIdx = (sMonth >= 1 && sMonth <= 12) ? (sMonth - 1) : 0;
 
     PCWSTR backBg        = isLightTheme ? L"#18000000" : L"#22FFFFFF";
@@ -3562,8 +3950,7 @@ wux::FrameworkElement BuildModernHoroscopeCardView(int32_t key, bool vi, bool is
                              L"<TextBlock Text='" + XmlEscape(titleLine) + L"' FontSize='12.3' FontWeight='SemiBold' TextWrapping='Wrap'/>";
 
                 if (!ev.description.empty()) {
-                    std::wstring desc = ev.description;
-                    if (desc.size() > 300) desc = desc.substr(0, 300) + L"...";
+                    std::wstring desc = TruncateUtf16Safe(ev.description, 300);
                     itemsXaml += L"<TextBlock Text='📝 " + XmlEscape(desc) + L"' FontSize='11.5' Opacity='0.85' Margin='0,3,0,0' TextWrapping='Wrap'/>";
                 }
 
@@ -3630,11 +4017,15 @@ wux::FrameworkElement BuildModernHoroscopeCardView(int32_t key, bool vi, bool is
     std::wstring directionsLine = std::wstring(h.huongHyThan) + (vi ? L" (Hỷ Thần)  •  " : L" (Joy)  •  ") +
                                   std::wstring(h.huongTaiThan) + (vi ? L" (Tài Thần)" : L" (Wealth)");
 
+    WCHAR maxHeightAttr[48]{};
+    double clampedMaxH = std::clamp(maxCardHeight, 260.0, 560.0);
+    _snwprintf_s(maxHeightAttr, _TRUNCATE, L" MaxHeight='%.0f'", clampedMaxH);
+
     std::wstring xaml =
         L"<Grid xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' "
         L"      xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' "
         L"      Name='" + std::wstring(kCustomHoroscopePageName) + L"' "
-        L"      HorizontalAlignment='Stretch' VerticalAlignment='Stretch'>"
+        L"      HorizontalAlignment='Stretch' VerticalAlignment='Stretch'" + std::wstring(maxHeightAttr) + L">"
         L"  <Grid.RowDefinitions>"
         L"    <RowDefinition Height='Auto'/>"
         L"    <RowDefinition Height='*'/>"
@@ -3691,14 +4082,15 @@ wux::FrameworkElement BuildModernHoroscopeCardView(int32_t key, bool vi, bool is
             auto backBorderEl = parsed.FindName(L"BackBannerBorder").try_as<wux::UIElement>();
             wux::UIElement clickTarget = backBorderEl ? backBorderEl : parsed.try_as<wux::UIElement>();
             if (clickTarget) {
-                clickTarget.AddHandler(
-                    wux::UIElement::PointerPressedEvent(),
-                    winrt::box_value(wuxi::PointerEventHandler(
-                        [](wf::IInspectable const&, wuxi::PointerRoutedEventArgs const& args) {
-                            args.Handled(true);
-                            RequestOpenHoroscopeForDateKey(0);
-                        })),
-                    true);
+                auto handler = winrt::box_value(wuxi::PointerEventHandler(
+                    [](wf::IInspectable const&, wuxi::PointerRoutedEventArgs const& args) {
+                        if (g_shuttingDown) return;
+                        args.Handled(true);
+                        RequestOpenHoroscopeForDateKey(0);
+                    }));
+                clickTarget.AddHandler(wux::UIElement::PointerPressedEvent(), handler, true);
+                t_horoscopePage.backClickTarget = winrt::make_weak(clickTarget);
+                t_horoscopePage.backClickHandler = std::move(handler);
             }
             return parsed;
         }
@@ -3816,6 +4208,14 @@ void RestoreHoroscopeCalendarChildren() {
 }
 
 void RemoveExistingHoroscopePageFromHost(wuxc::Panel const& hostPanel) {
+    if (auto clickTarget = t_horoscopePage.backClickTarget.get()) {
+        if (t_horoscopePage.backClickHandler) {
+            try { clickTarget.RemoveHandler(wux::UIElement::PointerPressedEvent(), t_horoscopePage.backClickHandler); } catch (...) {}
+        }
+    }
+    t_horoscopePage.backClickTarget = nullptr;
+    t_horoscopePage.backClickHandler = nullptr;
+
     if (!hostPanel) return;
     try {
         int count = wuxm::VisualTreeHelper::GetChildrenCount(hostPanel);
@@ -3835,6 +4235,7 @@ void RemoveExistingHoroscopePageFromHost(wuxc::Panel const& hostPanel) {
 }
 
 void UpdateHoroscopePageOnCurrentThread() {
+    if (g_shuttingDown) return;
     ModSettings settings = GetSettings();
     if (!settings.enableCalendarFlyout || !settings.enableHoroscopePage) {
         t_selectedHoroscopeKey = 0;
@@ -3844,7 +4245,11 @@ void UpdateHoroscopePageOnCurrentThread() {
     wux::UIElement calendarSlot = nullptr;
     if (!ResolveCalendarSlotAndHost(hostPanel, calendarSlot)) return;
 
-    if (t_horoscopePage.renderedKey == t_selectedHoroscopeKey) return;
+    bool isLightTheme = DetectPanelLightTheme(hostPanel);
+    if (t_horoscopePage.renderedKey == t_selectedHoroscopeKey &&
+        (t_selectedHoroscopeKey == 0 || t_horoscopePage.renderedIsLightTheme == isLightTheme)) {
+        return;
+    }
 
     const bool showDetail = (t_selectedHoroscopeKey != 0);
 
@@ -3853,12 +4258,21 @@ void UpdateHoroscopePageOnCurrentThread() {
 
         if (showDetail) {
             bool vi = UseVietnameseLabels(settings);
-            bool isLightTheme = DetectPanelLightTheme(hostPanel);
-            auto newCardRoot = BuildModernHoroscopeCardView(t_selectedHoroscopeKey, vi, isLightTheme);
+            double availH = 440.0;
+            try {
+                if (auto slotFe = calendarSlot.try_as<wux::FrameworkElement>()) {
+                    if (slotFe.ActualHeight() >= 220.0) availH = slotFe.ActualHeight();
+                } else if (hostPanel.ActualHeight() >= 260.0) {
+                    availH = hostPanel.ActualHeight() - 24.0;
+                }
+            } catch (...) {}
+
+            auto newCardRoot = BuildModernHoroscopeCardView(t_selectedHoroscopeKey, vi, isLightTheme, availH);
             if (newCardRoot) {
                 SyncHoroscopePagePosition(hostPanel, calendarSlot, newCardRoot);
                 hostPanel.Children().Append(newCardRoot);
                 t_horoscopePage.pageRoot = winrt::make_weak(newCardRoot);
+                t_horoscopePage.renderedIsLightTheme = isLightTheme;
 
                 if (t_horoscopePage.hiddenChildren.empty()) {
                     wux::UIElement targetToHide = calendarSlot ? calendarSlot : t_calendarView.get().try_as<wux::UIElement>();
@@ -3869,12 +4283,17 @@ void UpdateHoroscopePageOnCurrentThread() {
                         targetToHide.IsHitTestVisible(false);
                     }
                 }
+                t_horoscopePage.renderedKey = t_selectedHoroscopeKey;
+            } else {
+                RestoreHoroscopeCalendarChildren();
+                t_selectedHoroscopeKey = 0;
+                t_horoscopePage.renderedKey = 0;
             }
         } else {
             RestoreHoroscopeCalendarChildren();
+            t_horoscopePage.renderedKey = 0;
         }
 
-        t_horoscopePage.renderedKey = t_selectedHoroscopeKey;
         t_applyWrote = true;
     } catch (...) {
         LogCalendarException(L"Update horoscope page");
@@ -3950,6 +4369,7 @@ bool ComputeDisplayedMonthYearFromGrid(int& outYear, int& outMonth) {
 }
 
 void SyncCalendarMonthYearHeader(bool vi) {
+    if (t_selectedHoroscopeKey != 0) return;
     auto calView = t_calendarView.get();
     if (!calView) return;
 
@@ -3990,6 +4410,17 @@ void SyncCalendarMonthYearHeader(bool vi) {
 
     if (!bannerTb) return;
 
+    auto containsRangeDash = [](std::wstring const& s) {
+        return s.find(L'-') != std::wstring::npos ||
+               s.find(L'\u2013') != std::wstring::npos ||
+               s.find(L'\u2014') != std::wstring::npos;
+    };
+
+    std::wstring curText = ElementText(bannerTb);
+    if (!curText.empty() && curText != t_monthYearBannerAppliedText && t_monthYearBannerSavedText.empty()) {
+        t_monthYearBannerSavedText = curText;
+    }
+
     int visYear = 0, visMonth = 0;
     bool isMonthViewActive = ComputeDisplayedMonthYearFromGrid(visYear, visMonth);
 
@@ -4002,14 +4433,15 @@ void SyncCalendarMonthYearHeader(bool vi) {
             _snwprintf_s(desiredBuf, _TRUNCATE, L"%s %d", kMonthsEn[visMonth - 1], visYear);
         }
         std::wstring desired = desiredBuf;
-        if (ElementText(bannerTb) != desired) {
+        if (curText != desired) {
             try {
                 bannerTb.Text(desired);
+                t_monthYearBannerAppliedText = desired;
                 t_applyWrote = true;
             } catch (...) {}
         }
     } else {
-        std::wstring currentTbText = ElementText(bannerTb);
+        std::wstring currentTbText = curText;
         std::wstring nativeBtnContent;
         if (headerBtn) {
             try {
@@ -4023,20 +4455,21 @@ void SyncCalendarMonthYearHeader(bool vi) {
 
         int extractedY = 0;
         if (!nativeBtnContent.empty() && !IsMonthYearBannerString(nativeBtnContent)) {
-            if (ExtractYearFromText(nativeBtnContent, extractedY) && nativeBtnContent.find(L'-') == std::wstring::npos) {
+            if (ExtractYearFromText(nativeBtnContent, extractedY) && !containsRangeDash(nativeBtnContent)) {
                 t_lastKnownCalendarYear = extractedY;
             }
-            if (nativeBtnContent.find(L'-') != std::wstring::npos) {
+            if (containsRangeDash(nativeBtnContent)) {
                 if (currentTbText != nativeBtnContent) {
                     try {
                         bannerTb.Text(nativeBtnContent);
+                        t_monthYearBannerAppliedText = nativeBtnContent;
                         t_applyWrote = true;
                     } catch (...) {}
                 }
                 return;
             }
         } else if (!currentTbText.empty() && !IsMonthYearBannerString(currentTbText)) {
-            if (currentTbText.find(L'-') != std::wstring::npos) {
+            if (containsRangeDash(currentTbText)) {
                 return;
             }
             if (ExtractYearFromText(currentTbText, extractedY)) {
@@ -4059,6 +4492,7 @@ void SyncCalendarMonthYearHeader(bool vi) {
         if (currentTbText != desiredYearHeader) {
             try {
                 bannerTb.Text(desiredYearHeader);
+                t_monthYearBannerAppliedText = desiredYearHeader;
                 t_applyWrote = true;
             } catch (...) {}
         }
@@ -4100,6 +4534,7 @@ void ApplyOrUpdateTranslatedTextBlock(wuxc::TextBlock const& tb) {
                 st.propToken = tb.RegisterPropertyChangedCallback(
                     wuxc::TextBlock::TextProperty(),
                     [](wux::DependencyObject const& sender, wux::DependencyProperty const&) {
+                        if (g_shuttingDown) return;
                         if (!UseVietnameseLabels(GetSettings())) return;
                         if (auto targetTb = sender.try_as<wuxc::TextBlock>()) {
                             ApplyOrUpdateTranslatedTextBlock(targetTb);
@@ -4111,6 +4546,13 @@ void ApplyOrUpdateTranslatedTextBlock(wuxc::TextBlock const& tb) {
 }
 
 void RestoreTranslatedCalendarLabels() {
+    if (auto bannerTb = t_monthYearBannerTb.get()) {
+        if (!t_monthYearBannerSavedText.empty() && ElementText(bannerTb) == t_monthYearBannerAppliedText) {
+            try { bannerTb.Text(t_monthYearBannerSavedText); } catch (...) {}
+        }
+    }
+    t_monthYearBannerSavedText.clear();
+    t_monthYearBannerAppliedText.clear();
     t_monthYearBannerTb = nullptr;
     t_monthYearHeaderBtn = nullptr;
 
@@ -4313,6 +4755,7 @@ void StartSweepTimer() {
             t_sweepTimerRevoker = t_sweepTimer.Tick(
                 winrt::auto_revoke,
                 [](winrt::Windows::System::DispatcherQueueTimer const&, wf::IInspectable const&) {
+                    if (g_shuttingDown) return;
                     SweepDayItems();
                 });
         }
@@ -4343,12 +4786,14 @@ void RegisterCalendarTriggersOnCurrentThread() {
         t_windowTriggers.coreWindow = coreWindow;
         t_windowTriggers.activatedToken = coreWindow.Activated(
             [](wuc::CoreWindow const&, wuc::WindowActivatedEventArgs const& args) {
+                if (g_shuttingDown) return;
                 if (args.WindowActivationState() != wuc::CoreWindowActivationState::Deactivated) {
                     OnCalendarOpenedOnCurrentThread();
                 }
             });
         t_windowTriggers.visibilityChangedToken = coreWindow.VisibilityChanged(
             [](wuc::CoreWindow const&, wuc::VisibilityChangedEventArgs const& args) {
+                if (g_shuttingDown) return;
                 if (args.Visible()) OnCalendarOpenedOnCurrentThread();
             });
     } catch (...) {}
@@ -4385,6 +4830,7 @@ void RevokeLayoutUpdatedWatch() {
 }
 
 void OnCalendarLayoutUpdatedOnCurrentThread() {
+    if (g_shuttingDown) return;
     const ULONGLONG now = GetTickCount64();
     if (now - t_layoutUpdatedStartTick > kLayoutUpdatedWatchMs) {
         RevokeLayoutUpdatedWatch();
@@ -4548,6 +4994,7 @@ void OnCalendarOpenedOnCurrentThread() {
 }
 
 void SweepDayItems() {
+    if (g_shuttingDown) return;
     ModSettings settings = GetSettings();
     if (!settings.enableCalendarFlyout) {
         UninitializeDayItemsForCurrentThread();
@@ -4574,7 +5021,7 @@ void SweepDayItems() {
             t_dayItems.erase(t_dayItems.begin() + i);
             continue;
         }
-        ApplyToDayItem(item);
+        ApplyToDayItem(item, &settings);
         i++;
     }
 
@@ -4599,6 +5046,7 @@ void SweepDayItems() {
 }
 
 void UninitializeDayItemsForCurrentThread() {
+    RevokeLayoutUpdatedWatch();
     if (auto cv = t_calendarView.get()) {
         if (t_calendarViewHandlersAdded) {
             try {
@@ -4722,8 +5170,15 @@ void UninitializeDayItemsForCurrentThread() {
 // Taskbar Clock & Tooltip Horoscope (explorer.exe)
 
 std::atomic<bool> g_systemTrayModuleHooked{false};
-thread_local bool t_inRefreshIcon = false;
-thread_local bool t_inGetTimeToolTipString = false;
+std::atomic<bool> g_systemTrayHookAttempted{false};
+thread_local int t_refreshIconDepth = 0;
+thread_local int t_tooltipDepth = 0;
+
+struct ThreadDepthGuard {
+    int& depth;
+    explicit ThreadDepthGuard(int& d) : depth(d) { depth++; }
+    ~ThreadDepthGuard() { if (depth > 0) depth--; }
+};
 
 using GetTimeFormatEx_t = decltype(&GetTimeFormatEx);
 GetTimeFormatEx_t GetTimeFormatEx_Original;
@@ -4749,19 +5204,26 @@ ClockSystemTrayIconDataModel_GetTimeToolTipString_t
     ClockSystemTrayIconDataModel_GetTimeToolTipString_Legacy_Original;
 
 void WINAPI ClockSystemTrayIconDataModel_RefreshIcon_Hook(LPVOID pThis, LPVOID param1) {
-    t_inRefreshIcon = true;
+    if (g_shuttingDown) {
+        ClockSystemTrayIconDataModel_RefreshIcon_Original(pThis, param1);
+        return;
+    }
+    ThreadDepthGuard guard(t_refreshIconDepth);
     ClockSystemTrayIconDataModel_RefreshIcon_Original(pThis, param1);
-    t_inRefreshIcon = false;
 }
 
 void WINAPI ClockSystemTrayIconDataModel2_RefreshIcon_Hook(LPVOID pThis, LPVOID param1) {
-    t_inRefreshIcon = true;
+    if (g_shuttingDown) {
+        ClockSystemTrayIconDataModel2_RefreshIcon_Original(pThis, param1);
+        return;
+    }
+    ThreadDepthGuard guard(t_refreshIconDepth);
     ClockSystemTrayIconDataModel2_RefreshIcon_Original(pThis, param1);
-    t_inRefreshIcon = false;
 }
 
 void AppendHoroscopeToToolTipString(LPVOID tooltipPtrPtr) {
-    if (!tooltipPtrPtr) return;
+    if (!tooltipPtrPtr || g_shuttingDown) return;
+    if (!g_fastEnableTaskbarTooltip.load(std::memory_order_relaxed)) return;
 
     ModSettings settings = GetSettings();
     if (!settings.enableTaskbarTooltip) return;
@@ -4784,7 +5246,7 @@ void AppendHoroscopeToToolTipString(LPVOID tooltipPtrPtr) {
             _snwprintf_s(viSolarLine, _TRUNCATE, L"☀️ %s, Ngày %02d %s Năm %d",
                          kWeekdaysViFull[weekdayIdx], st.wDay, kMonthsVi[monthIdx], st.wYear);
 
-            size_t firstBreak = currentTooltip.find(L"\r\n");
+            size_t firstBreak = currentTooltip.find_first_of(L"\r\n");
             if (firstBreak != std::wstring::npos) {
                 std::wstring remainder = TrimWhitespace(LocalizeTooltipNativeTextToVi(currentTooltip.substr(firstBreak)));
                 if (!remainder.empty()) {
@@ -4805,10 +5267,14 @@ void AppendHoroscopeToToolTipString(LPVOID tooltipPtrPtr) {
 LPVOID InvokeGetTimeToolTipStringHook(
     LPVOID pThis, LPVOID p1, LPVOID p2, LPVOID p3, LPVOID p4,
     ClockSystemTrayIconDataModel_GetTimeToolTipString_t original) {
-    t_inGetTimeToolTipString = true;
+    if (g_shuttingDown) {
+        return original(pThis, p1, p2, p3, p4);
+    }
+    ThreadDepthGuard guard(t_tooltipDepth);
     LPVOID ret = original(pThis, p1, p2, p3, p4);
-    AppendHoroscopeToToolTipString(ret);
-    t_inGetTimeToolTipString = false;
+    if (t_tooltipDepth == 1) {
+        AppendHoroscopeToToolTipString(ret);
+    }
     return ret;
 }
 
@@ -4945,12 +5411,18 @@ using LoadLibraryExW_t = decltype(&LoadLibraryExW);
 LoadLibraryExW_t LoadLibraryExW_Original;
 HMODULE WINAPI LoadLibraryExW_Hook(LPCWSTR lpLibFileName, HANDLE hFile, DWORD dwFlags) {
     HMODULE module = LoadLibraryExW_Original(lpLibFileName, hFile, dwFlags);
-    if (module && !g_systemTrayModuleHooked && GetSystemTrayModuleHandle() == module) {
-        if (!g_systemTrayModuleHooked.exchange(true)) {
+    if (!module || g_shuttingDown || g_systemTrayModuleHooked || g_systemTrayHookAttempted) {
+        return module;
+    }
+    constexpr DWORD kDataFileFlags = LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE;
+    if (dwFlags & kDataFileFlags) {
+        return module;
+    }
+    if (GetSystemTrayModuleHandle() == module) {
+        if (!g_systemTrayHookAttempted.exchange(true)) {
             if (HookSystemTraySymbols(module)) {
+                g_systemTrayModuleHooked = true;
                 Wh_ApplyHookOperations();
-            } else {
-                g_systemTrayModuleHooked = false;
             }
         }
     }
@@ -4963,16 +5435,23 @@ int WINAPI GetTimeFormatEx_Hook(LPCWSTR lpLocaleName,
                                 LPCWSTR lpFormat,
                                 LPWSTR lpTimeStr,
                                 int cchTime) {
-    if (t_inRefreshIcon && !t_inGetTimeToolTipString) {
+    if (!g_shuttingDown && t_refreshIconDepth > 0 && t_tooltipDepth == 0 &&
+        g_fastEnableTaskbarClock.load(std::memory_order_relaxed)) {
         ModSettings settings = GetSettings();
         if (settings.enableTaskbarClock && settings.taskbarClockSolarOnTop) {
-            if (!cchTime) {
+            if (cchTime == 0) {
                 return FORMATTED_BUFFER_SIZE;
+            }
+            if (cchTime < 0 || !lpTimeStr) {
+                return GetTimeFormatEx_Original(lpLocaleName, dwFlags, lpTime, lpFormat, lpTimeStr, cchTime);
             }
 
             WCHAR origTime[128]{};
-            GetTimeFormatEx_Original(lpLocaleName, dwFlags, lpTime, lpFormat,
-                                     origTime, ARRAYSIZE(origTime));
+            int origLen = GetTimeFormatEx_Original(lpLocaleName, dwFlags, lpTime, lpFormat,
+                                                   origTime, ARRAYSIZE(origTime));
+            if (origLen <= 0) {
+                return GetTimeFormatEx_Original(lpLocaleName, dwFlags, lpTime, lpFormat, lpTimeStr, cchTime);
+            }
 
             SYSTEMTIME st{};
             if (lpTime && IsValidDate(lpTime->wYear, lpTime->wMonth, lpTime->wDay)) {
@@ -5010,11 +5489,15 @@ int WINAPI GetDateFormatEx_Hook(LPCWSTR lpLocaleName,
                                 LPWSTR lpDateStr,
                                 int cchDate,
                                 LPCWSTR lpCalendar) {
-    if (t_inRefreshIcon && !t_inGetTimeToolTipString && !(dwFlags & DATE_LONGDATE)) {
+    if (!g_shuttingDown && t_refreshIconDepth > 0 && t_tooltipDepth == 0 && !(dwFlags & DATE_LONGDATE) &&
+        g_fastEnableTaskbarClock.load(std::memory_order_relaxed)) {
         ModSettings settings = GetSettings();
         if (settings.enableTaskbarClock) {
-            if (!cchDate) {
+            if (cchDate == 0) {
                 return FORMATTED_BUFFER_SIZE;
+            }
+            if (cchDate < 0 || !lpDateStr) {
+                return GetDateFormatEx_Original(lpLocaleName, dwFlags, lpDate, lpFormat, lpDateStr, cchDate, lpCalendar);
             }
 
             SYSTEMTIME st{};
@@ -5031,8 +5514,11 @@ int WINAPI GetDateFormatEx_Hook(LPCWSTR lpLocaleName,
                 _snwprintf_s(lpDateStr, cchDate, _TRUNCATE, L"%s", lunarStr.c_str());
             } else {
                 WCHAR origDate[128]{};
-                GetDateFormatEx_Original(lpLocaleName, dwFlags, lpDate, lpFormat,
-                                         origDate, ARRAYSIZE(origDate), lpCalendar);
+                int origLen = GetDateFormatEx_Original(lpLocaleName, dwFlags, lpDate, lpFormat,
+                                                       origDate, ARRAYSIZE(origDate), lpCalendar);
+                if (origLen <= 0) {
+                    return GetDateFormatEx_Original(lpLocaleName, dwFlags, lpDate, lpFormat, lpDateStr, cchDate, lpCalendar);
+                }
                 _snwprintf_s(lpDateStr, cchDate, _TRUNCATE, L"%s • %s",
                              origDate, lunarStr.c_str());
             }
@@ -5091,10 +5577,12 @@ using GetIfTable2_t = ULONG(WINAPI*)(PVOID* Table);
 using FreeMibTable_t = void(WINAPI*)(PVOID Memory);
 using IcmpCreateFile_t = HANDLE(WINAPI*)();
 using IcmpSendEcho_t = DWORD(WINAPI*)(HANDLE, DWORD, LPVOID, WORD, LPVOID, LPVOID, DWORD, DWORD);
+using IcmpSendEcho2_t = DWORD(WINAPI*)(HANDLE, HANDLE, PVOID, PVOID, DWORD, LPVOID, WORD, LPVOID, LPVOID, DWORD, DWORD);
 using IcmpCloseHandle_t = BOOL(WINAPI*)(HANDLE);
 
 constexpr size_t kMibIfTable2TableOffset    = 8;
 constexpr size_t kMibIfRow2Size             = 1352;
+constexpr size_t kMibIfRow2LuidOffset       = 0;
 constexpr size_t kMibIfRow2TypeOffset       = 1128;
 constexpr size_t kMibIfRow2FlagsOffset      = 1152;
 constexpr size_t kMibIfRow2OperStatusOffset = 1156;
@@ -5105,6 +5593,22 @@ constexpr size_t kMibIfRow2OutOctetsOffset  = 1280;
 constexpr size_t kIcmpReplySize             = 40;
 constexpr size_t kIcmpReplyStatusOffset     = 4;
 constexpr size_t kIcmpReplyRttOffset        = 8;
+
+void LaunchSystem32Exe(PCWSTR exeName) {
+    if (!exeName || !*exeName) return;
+    WCHAR sysDir[MAX_PATH]{};
+    UINT len = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
+    if (len == 0 || len >= ARRAYSIZE(sysDir) - 2) return;
+    std::wstring fullPath = std::wstring(sysDir) + L"\\" + exeName;
+    ShellExecuteW(nullptr, L"open", fullPath.c_str(), nullptr, sysDir, SW_SHOWNORMAL);
+}
+
+void LaunchMsSettingsUri(PCWSTR uri) {
+    if (!uri || !*uri) return;
+    WCHAR sysDir[MAX_PATH]{};
+    PCWSTR dirPtr = (GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir)) > 0) ? sysDir : nullptr;
+    ShellExecuteW(nullptr, L"open", uri, nullptr, dirPtr, SW_SHOWNORMAL);
+}
 
 struct LiveSystemMetrics {
     int cpuPercent = 0;
@@ -5136,16 +5640,17 @@ struct StatsColumn {
 std::mutex g_sysMonitorMutex;
 [[clang::no_destroy]] std::optional<std::thread> g_sysMonitorThread;
 [[clang::no_destroy]] std::optional<std::thread> g_pingScannerThread;
+SRWLOCK g_sysMonitorEventsLock = SRWLOCK_INIT;
 HANDLE g_sysMonitorStopEvent = nullptr;
 HANDLE g_sysMonitorWakeEvent = nullptr;
+std::atomic<DWORD> g_sysMonitorThreadId{0};
+std::mutex g_activeMenuHwndsMutex;
+std::vector<HWND> g_activeMenuHwnds;
 std::atomic<bool> g_sysMonitorRunning{false};
 std::atomic<HWND> g_statsWidgetHwnd{nullptr};
 std::atomic<int> g_userOffsetX{0};
 std::atomic<int> g_secUserOffsetX{0};
 std::atomic<HWND> g_draggedHwnd{nullptr};
-std::atomic<int> g_cachedBaseDefaultSecX{0};
-std::atomic<int> g_cachedMinAllowedSecX{0};
-std::atomic<int> g_cachedMaxAllowedSecX{0};
 std::atomic<int> g_livePingMs{-1};
 std::atomic<DWORD> g_activePingTargetIp{0};
 std::atomic<bool> g_isDraggingWidget{false};
@@ -5153,8 +5658,52 @@ std::atomic<bool> g_isContextMenuOpen{false};
 std::atomic<int> g_cachedBaseDefaultX{0};
 std::atomic<int> g_cachedMinAllowedX{0};
 std::atomic<int> g_cachedMaxAllowedX{0};
+std::atomic<bool> g_displayTopologyChanged{false};
 POINT g_dragStartCursor{};
 int g_dragStartOffsetX = 0;
+
+struct SecondaryTrayInstance;
+
+void SignalSysMonitorWake() {
+    AcquireSRWLockShared(&g_sysMonitorEventsLock);
+    if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+    ReleaseSRWLockShared(&g_sysMonitorEventsLock);
+}
+
+void SignalSysMonitorStop() {
+    AcquireSRWLockShared(&g_sysMonitorEventsLock);
+    if (g_sysMonitorStopEvent) SetEvent(g_sysMonitorStopEvent);
+    ReleaseSRWLockShared(&g_sysMonitorEventsLock);
+}
+
+bool WaitSysMonitorStop(DWORD timeoutMs) {
+    if (g_shuttingDown) return true;
+    HANDLE dupStop = nullptr;
+    AcquireSRWLockShared(&g_sysMonitorEventsLock);
+    if (g_sysMonitorStopEvent) {
+        DuplicateHandle(GetCurrentProcess(), g_sysMonitorStopEvent, GetCurrentProcess(),
+                        &dupStop, SYNCHRONIZE, FALSE, 0);
+    }
+    ReleaseSRWLockShared(&g_sysMonitorEventsLock);
+    if (!dupStop) return true;
+    DWORD r = WaitForSingleObject(dupStop, timeoutMs);
+    CloseHandle(dupStop);
+    return (r == WAIT_OBJECT_0 || r == WAIT_FAILED || g_shuttingDown);
+}
+
+void RegisterActiveMenuHwnd(HWND hw) {
+    if (!hw) return;
+    std::lock_guard<std::mutex> lock(g_activeMenuHwndsMutex);
+    if (std::find(g_activeMenuHwnds.begin(), g_activeMenuHwnds.end(), hw) == g_activeMenuHwnds.end()) {
+        g_activeMenuHwnds.push_back(hw);
+    }
+}
+
+void UnregisterActiveMenuHwnd(HWND hw) {
+    if (!hw) return;
+    std::lock_guard<std::mutex> lock(g_activeMenuHwndsMutex);
+    g_activeMenuHwnds.erase(std::remove(g_activeMenuHwnds.begin(), g_activeMenuHwnds.end(), hw), g_activeMenuHwnds.end());
+}
 
 constexpr PCWSTR kStatsWidgetClassName = L"VnLunarTaskbarStatsWidgetWnd";
 constexpr PCWSTR kStandaloneRegKey = L"Software\\VnLunarAlmanac\\Settings";
@@ -5183,7 +5732,7 @@ int LoadPersistedOffsetX() {
         int val = 0;
         DWORD sz = sizeof(val), type = 0;
         if (RegQueryValueExW(hKey, L"StatsOffsetX", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
-            type == REG_DWORD) {
+            type == REG_DWORD && sz == sizeof(DWORD)) {
             RegCloseKey(hKey);
             return std::clamp(val, -8000, 8000);
         }
@@ -5193,7 +5742,7 @@ int LoadPersistedOffsetX() {
         int val = 0;
         DWORD sz = sizeof(val), type = 0;
         if (RegQueryValueExW(hKey, L"StatsOffsetX", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
-            type == REG_DWORD) {
+            type == REG_DWORD && sz == sizeof(DWORD)) {
             RegCloseKey(hKey);
             return std::clamp(val, -8000, 8000);
         }
@@ -5208,7 +5757,7 @@ int LoadPersistedSecOffsetX() {
         int val = 0;
         DWORD sz = sizeof(val), type = 0;
         if (RegQueryValueExW(hKey, L"SecondaryStatsOffsetX", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
-            type == REG_DWORD) {
+            type == REG_DWORD && sz == sizeof(DWORD)) {
             RegCloseKey(hKey);
             return std::clamp(val, -8000, 8000);
         }
@@ -5218,7 +5767,7 @@ int LoadPersistedSecOffsetX() {
         int val = 0;
         DWORD sz = sizeof(val), type = 0;
         if (RegQueryValueExW(hKey, L"SecondaryStatsOffsetX", nullptr, &type, reinterpret_cast<LPBYTE>(&val), &sz) == ERROR_SUCCESS &&
-            type == REG_DWORD) {
+            type == REG_DWORD && sz == sizeof(DWORD)) {
             RegCloseKey(hKey);
             return std::clamp(val, -8000, 8000);
         }
@@ -5247,7 +5796,7 @@ void SavePersistedOffsetX(int offsetX) {
 
 void PersistToggleToStandaloneRegistry(PCWSTR name, bool enabled) {
     HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, kStandaloneRegKey, 0, KEY_WRITE, &hKey) == ERROR_SUCCESS) {
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, kStandaloneRegKey, 0, nullptr, 0, KEY_WRITE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
         DWORD dw = enabled ? 1u : 0u;
         RegSetValueExW(hKey, name, 0, REG_DWORD, reinterpret_cast<const BYTE*>(&dw), sizeof(dw));
         RegCloseKey(hKey);
@@ -5317,7 +5866,7 @@ std::vector<StatsColumn> BuildActiveColumns(ModSettings const& settings,
                                             LiveSystemMetrics const& m,
                                             bool lightTheme) {
     std::vector<StatsColumn> cols;
-    if (!settings.enableTaskbarSystemStats) return cols;
+    if (!settings.enableTaskbarSystemStats && !settings.enableSecondaryMonitorStats) return cols;
 
     D2D1_COLOR_F normalValColor = PickLoadValueColor(0, lightTheme);
     D2D1_COLOR_F subValColor = lightTheme ? D2D1::ColorF(0.24f, 0.26f, 0.30f, 0.95f)
@@ -5502,12 +6051,14 @@ bool SampleNetworkOctetsFromIfTable2(GetIfTable2_t pGetIfTable2,
                 if (type == 131) continue;     // IF_TYPE_TUNNEL
             }
 
-            uint64_t inOct = 0, outOct = 0;
+            uint64_t luidVal = 0, inOct = 0, outOct = 0;
+            memcpy(&luidVal, row + kMibIfRow2LuidOffset, sizeof(luidVal));
             memcpy(&inOct, row + kMibIfRow2InOctetsOffset, sizeof(inOct));
             memcpy(&outOct, row + kMibIfRow2OutOctetsOffset, sizeof(outOct));
             sumIn += inOct;
             sumOut += outOct;
-            sig = (sig ^ (i + 1u)) * 16777619u;
+            sig = (sig ^ static_cast<uint32_t>(luidVal & 0xFFFFFFFFu)) * 16777619u;
+            sig = (sig ^ static_cast<uint32_t>(luidVal >> 32)) * 16777619u;
             matched++;
         }
         if (matched > 0) {
@@ -5528,16 +6079,63 @@ bool SampleNetworkOctetsFromIfTable2(GetIfTable2_t pGetIfTable2,
     return ok;
 }
 
-bool ProbeSingleIcmpMs(IcmpSendEcho_t pIcmpSendEcho, HANDLE hIcmp, DWORD ipNetOrder, int& outMs) {
-    if (!pIcmpSendEcho || !hIcmp || hIcmp == INVALID_HANDLE_VALUE) return false;
+bool ProbeSingleIcmpMs(IcmpSendEcho_t pIcmpSendEcho,
+                       IcmpSendEcho2_t pIcmpSendEcho2,
+                       HANDLE hIcmp,
+                       DWORD ipNetOrder,
+                       int& outMs) {
+    if (!hIcmp || hIcmp == INVALID_HANDLE_VALUE || g_shuttingDown) return false;
     char sendData[16] = "VnLunarPing1234";
-    BYTE replyBuf[kIcmpReplySize + 64]{};
+    alignas(8) BYTE replyBuf[kIcmpReplySize + 64]{};
 
     LARGE_INTEGER freq{}, t0{}, t1{};
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
-    DWORD ret = pIcmpSendEcho(hIcmp, ipNetOrder, sendData, sizeof(sendData),
-                              nullptr, replyBuf, sizeof(replyBuf), 1000);
+
+    DWORD ret = 0;
+    if (pIcmpSendEcho2) {
+        HANDLE hIcmpEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE dupStop = nullptr;
+        AcquireSRWLockShared(&g_sysMonitorEventsLock);
+        if (g_sysMonitorStopEvent) {
+            DuplicateHandle(GetCurrentProcess(), g_sysMonitorStopEvent, GetCurrentProcess(),
+                            &dupStop, SYNCHRONIZE, FALSE, 0);
+        }
+        ReleaseSRWLockShared(&g_sysMonitorEventsLock);
+
+        if (hIcmpEvent && dupStop) {
+            ret = pIcmpSendEcho2(hIcmp, hIcmpEvent, nullptr, nullptr, ipNetOrder,
+                                 sendData, sizeof(sendData), nullptr, replyBuf, sizeof(replyBuf), 1000);
+            if (ret == 0 && GetLastError() == ERROR_IO_PENDING) {
+                HANDLE waitHandles[2] = { dupStop, hIcmpEvent };
+                DWORD w = WaitForMultipleObjects(2, waitHandles, FALSE, 1200);
+                if (w == WAIT_OBJECT_0 + 1) {
+                    // Async reply completed into replyBuf
+                    ret = 1;
+                } else {
+                    // Shutting down or timed out -> cancel pending I/O before stack buffer leaves scope
+                    CancelIo(hIcmp);
+                    WaitForSingleObject(hIcmpEvent, 150);
+                    CloseHandle(hIcmpEvent);
+                    CloseHandle(dupStop);
+                    return false;
+                }
+            }
+            CloseHandle(hIcmpEvent);
+            CloseHandle(dupStop);
+        } else {
+            if (hIcmpEvent) CloseHandle(hIcmpEvent);
+            if (dupStop) CloseHandle(dupStop);
+            if (pIcmpSendEcho) {
+                ret = pIcmpSendEcho(hIcmp, ipNetOrder, sendData, sizeof(sendData),
+                                    nullptr, replyBuf, sizeof(replyBuf), 1000);
+            }
+        }
+    } else if (pIcmpSendEcho) {
+        ret = pIcmpSendEcho(hIcmp, ipNetOrder, sendData, sizeof(sendData),
+                            nullptr, replyBuf, sizeof(replyBuf), 1000);
+    }
+
     QueryPerformanceCounter(&t1);
     if (ret == 0) return false;
 
@@ -5596,11 +6194,19 @@ std::vector<DWORD> DetectActiveSystemPublicDnsServers(HMODULE hIphlp) {
         buf.resize(bufLen);
         rc = pGetAdaptersAddresses(kAfInet, kFlags, nullptr, buf.data(), &bufLen);
     }
-    if (rc != NO_ERROR) return result;
+    if (rc != NO_ERROR || bufLen < 112 || bufLen > buf.size()) return result;
 
     // Exact x64 ABI offsets of IP_ADAPTER_ADDRESSES / IP_ADAPTER_DNS_SERVER_ADDRESS / sockaddr_in
-    const BYTE* adapter = buf.data();
-    while (adapter) {
+    // Strict pointer-within-buffer bounds verification prevents OOB reads on malformed/truncated responses
+    const BYTE* bufStart = buf.data();
+    const BYTE* bufEnd = bufStart + bufLen;
+    auto inBounds = [&](const BYTE* ptr, size_t needBytes) -> bool {
+        return ptr && ptr >= bufStart && ptr <= bufEnd && static_cast<size_t>(bufEnd - ptr) >= needBytes;
+    };
+
+    const BYTE* adapter = bufStart;
+    int adapterGuard = 0;
+    while (inBounds(adapter, 112) && ++adapterGuard <= 256) {
         DWORD ifIndex = 0;
         const BYTE* nextAdapter = nullptr;
         const BYTE* dnsNode = nullptr;
@@ -5611,12 +6217,15 @@ std::vector<DWORD> DetectActiveSystemPublicDnsServers(HMODULE hIphlp) {
         memcpy(&operStatus, adapter + 104, sizeof(operStatus));
 
         if (operStatus == 1 && (bestIf == 0 || ifIndex == bestIf)) {
-            while (dnsNode) {
+            int dnsGuard = 0;
+            while (inBounds(dnsNode, 28) && ++dnsGuard <= 64) {
                 const BYTE* nextDns = nullptr;
                 const BYTE* sockAddr = nullptr;
+                INT sockAddrLen = 0;
                 memcpy(&nextDns, dnsNode + 8, sizeof(nextDns));
                 memcpy(&sockAddr, dnsNode + 16, sizeof(sockAddr));
-                if (sockAddr) {
+                memcpy(&sockAddrLen, dnsNode + 24, sizeof(sockAddrLen));
+                if (sockAddrLen >= 8 && inBounds(sockAddr, 8)) {
                     USHORT family = 0;
                     DWORD ip = 0;
                     memcpy(&family, sockAddr + 0, sizeof(family));
@@ -5678,9 +6287,10 @@ void RunPingScannerLoop() {
 
     auto pIcmpCreateFile = reinterpret_cast<IcmpCreateFile_t>(GetProcAddress(hIphlp, "IcmpCreateFile"));
     auto pIcmpSendEcho = reinterpret_cast<IcmpSendEcho_t>(GetProcAddress(hIphlp, "IcmpSendEcho"));
+    auto pIcmpSendEcho2 = reinterpret_cast<IcmpSendEcho2_t>(GetProcAddress(hIphlp, "IcmpSendEcho2"));
     auto pIcmpCloseHandle = reinterpret_cast<IcmpCloseHandle_t>(GetProcAddress(hIphlp, "IcmpCloseHandle"));
 
-    if (!pIcmpCreateFile || !pIcmpSendEcho || !pIcmpCloseHandle) {
+    if (!pIcmpCreateFile || (!pIcmpSendEcho && !pIcmpSendEcho2) || !pIcmpCloseHandle) {
         FreeLibrary(hIphlp);
         return;
     }
@@ -5700,13 +6310,16 @@ void RunPingScannerLoop() {
 
     std::vector<DWORD> targets;
     DWORD activeTargetIp = 0;
+    DWORD lastPrimaryDnsIp = 0;
+    bool inFailoverMode = false;
     ULONGLONG lastDnsCheckTick = 0;
 
     while (!g_shuttingDown) {
         ModSettings s = GetSettings();
         if ((s.enableTaskbarSystemStats || s.enableSecondaryMonitorStats) && s.showPingStats) {
             ULONGLONG now = GetTickCount64();
-            if (targets.empty() || activeTargetIp == 0 || (now - lastDnsCheckTick >= 10000ULL)) {
+            ULONGLONG dnsRecheckInterval = inFailoverMode ? 60000ULL : 15000ULL;
+            if (targets.empty() || activeTargetIp == 0 || (now - lastDnsCheckTick >= dnsRecheckInterval)) {
                 lastDnsCheckTick = now;
                 targets = DetectActiveSystemPublicDnsServers(hIphlp);
                 for (DWORD fb : kFallbackTargets) {
@@ -5714,14 +6327,18 @@ void RunPingScannerLoop() {
                         targets.push_back(fb);
                     }
                 }
-                // Always prefer the user's primary configured DNS server (targets[0]) without random flipping
                 if (!targets.empty()) {
-                    activeTargetIp = targets[0];
+                    // Only switch back to targets[0] if primary DNS actually changed, we aren't failed over, or 60s retry elapsed
+                    if (activeTargetIp == 0 || targets[0] != lastPrimaryDnsIp || inFailoverMode) {
+                        lastPrimaryDnsIp = targets[0];
+                        activeTargetIp = targets[0];
+                        inFailoverMode = false;
+                    }
                 }
             }
 
             int measuredMs = -1;
-            if (activeTargetIp != 0 && ProbeSingleIcmpMs(pIcmpSendEcho, hIcmp, activeTargetIp, measuredMs)) {
+            if (activeTargetIp != 0 && ProbeSingleIcmpMs(pIcmpSendEcho, pIcmpSendEcho2, hIcmp, activeTargetIp, measuredMs)) {
                 g_activePingTargetIp.store(activeTargetIp);
             } else {
                 // Only failover to secondary DNS / fallback if primary actually fails
@@ -5730,9 +6347,10 @@ void RunPingScannerLoop() {
                     if (g_shuttingDown) break;
                     if (ip == activeTargetIp) continue;
                     int ms = -1;
-                    if (ProbeSingleIcmpMs(pIcmpSendEcho, hIcmp, ip, ms)) {
+                    if (ProbeSingleIcmpMs(pIcmpSendEcho, pIcmpSendEcho2, hIcmp, ip, ms)) {
                         activeTargetIp = ip;
                         measuredMs = ms;
+                        inFailoverMode = (!targets.empty() && ip != targets[0]);
                         g_activePingTargetIp.store(activeTargetIp);
                         recovered = true;
                         break;
@@ -5741,18 +6359,17 @@ void RunPingScannerLoop() {
                 if (!recovered) {
                     activeTargetIp = 0;
                     measuredMs = -1;
+                    inFailoverMode = false;
                     g_activePingTargetIp.store(0);
                 }
             }
 
             if (g_livePingMs.exchange(measuredMs) != measuredMs) {
-                if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+                SignalSysMonitorWake();
             }
         }
 
-        HANDLE stopEv = g_sysMonitorStopEvent;
-        if (!stopEv) break;
-        if (WaitForSingleObject(stopEv, 2500) == WAIT_OBJECT_0) break;
+        if (WaitSysMonitorStop(2500)) break;
     }
 
     pIcmpCloseHandle(hIcmp);
@@ -5774,23 +6391,21 @@ bool IsWindowCloakedByDwm(HWND hWnd) {
 }
 
 std::atomic<HWND> g_cachedPrimaryTrayHwnd{nullptr};
+SRWLOCK g_watchedTraysLock = SRWLOCK_INIT;
+std::vector<HWND> g_watchedSecondaryTrayHwnds;
 
-bool IsTrueFullscreenAppActiveUncached(HWND hTrayWnd, RECT const& rcMonitor) {
-    HWND hFg = GetForegroundWindow();
-    if (!hFg || hFg == hTrayWnd || hFg == GetDesktopWindow() || hFg == GetShellWindow()) {
-        return false;
+bool IsShellOrNonFullscreenProcess(DWORD pid) {
+    if (pid == 0 || pid == GetCurrentProcessId()) return true;
+    struct PidCache { DWORD pid = 0; bool isShell = false; };
+    static thread_local std::vector<PidCache> s_pidCache;
+    for (const auto& e : s_pidCache) {
+        if (e.pid == pid) return e.isShell;
     }
 
-    // 1. Process check: Any Windows Shell, system flyout, or explorer process is NEVER a fullscreen game
-    DWORD fgPid = 0;
-    GetWindowThreadProcessId(hFg, &fgPid);
-    if (fgPid == 0 || fgPid == GetCurrentProcessId()) {
-        return false;
-    }
-
-    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, fgPid);
+    bool isShell = false;
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (hProc) {
-        WCHAR procPath[MAX_PATH]{};
+        WCHAR procPath[1024]{};
         DWORD procPathLen = ARRAYSIZE(procPath);
         if (QueryFullProcessImageNameW(hProc, 0, procPath, &procPathLen)) {
             PCWSTR exeName = wcsrchr(procPath, L'\\');
@@ -5802,109 +6417,110 @@ bool IsTrueFullscreenAppActiveUncached(HWND hTrayWnd, RECT const& rcMonitor) {
                 _wcsicmp(exeName, L"SearchUI.exe") == 0 ||
                 _wcsicmp(exeName, L"Cortana.exe") == 0 ||
                 _wcsicmp(exeName, L"ShellExperienceHost.exe") == 0 ||
+                _wcsicmp(exeName, L"ShellHost.exe") == 0 ||
                 _wcsicmp(exeName, L"TextInputHost.exe") == 0 ||
                 _wcsicmp(exeName, L"SystemSettings.exe") == 0 ||
-                _wcsicmp(exeName, L"ApplicationFrameHost.exe") == 0 ||
                 _wcsicmp(exeName, L"ScreenClippingHost.exe") == 0 ||
                 _wcsicmp(exeName, L"SnippingTool.exe") == 0 ||
                 _wcsicmp(exeName, L"Widgets.exe") == 0 ||
                 _wcsicmp(exeName, L"LockApp.exe") == 0 ||
                 _wcsicmp(exeName, L"taskmgr.exe") == 0 ||
                 _wcsicmp(exeName, L"WindhawkUI.exe") == 0) {
-                CloseHandle(hProc);
-                return false;
+                isShell = true;
             }
         }
         CloseHandle(hProc);
     }
+    if (s_pidCache.size() >= 32) s_pidCache.clear();
+    s_pidCache.push_back({ pid, isShell });
+    return isShell;
+}
 
-    // 2. Class check for Shell / Modern UI / XAML backdrop & popups (both hFg and root ancestor)
-    auto isShellOrPopupClass = [](HWND hWnd) -> bool {
-        if (!hWnd) return false;
-        WCHAR cls[128]{};
-        if (GetClassNameW(hWnd, cls, ARRAYSIZE(cls)) <= 0) return false;
-        if (_wcsicmp(cls, L"Progman") == 0 ||
-            _wcsicmp(cls, L"WorkerW") == 0 ||
-            _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
-            _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
-            _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
-            _wcsicmp(cls, L"ControlCenterWindow") == 0 ||
-            _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
-            _wcsicmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
-            _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
-            _wcsicmp(cls, L"PopupHost") == 0 ||
-            _wcsicmp(cls, L"NativeHWNDHost") == 0 ||
-            wcsstr(cls, L"Xaml") != nullptr ||
-            wcsstr(cls, L"StartMenu") != nullptr ||
-            wcsstr(cls, L"Start") != nullptr ||
-            wcsstr(cls, L"Shell_") != nullptr ||
-            wcsstr(cls, L"CoreWindow") != nullptr ||
-            wcsstr(cls, L"Popup") != nullptr ||
-            wcsstr(cls, L"Flyout") != nullptr ||
-            wcsstr(cls, L"HwndWrapper") != nullptr) {
-            return true;
-        }
-        return false;
-    };
-
-    if (isShellOrPopupClass(hFg)) return false;
-    HWND hRoot = GetAncestor(hFg, GA_ROOT);
-    if (hRoot && hRoot != hFg && isShellOrPopupClass(hRoot)) return false;
-
-    // 3. Taskbar overlap check: If hFg does not physically cover the taskbar rect,
-    // then the taskbar remains visible on screen and the stats widget must NOT be hidden!
-    RECT rcTray{};
-    if (GetWindowRect(hTrayWnd, &rcTray)) {
-        RECT rcFg{};
-        if (GetWindowRect(hFg, &rcFg)) {
-            // Taskbar at bottom: if hFg ends at or above taskbar top, it doesn't cover taskbar
-            if (rcTray.top > rcMonitor.top && rcFg.bottom <= rcTray.top + 2) {
-                return false;
-            }
-            // Taskbar at top: if hFg starts at or below taskbar bottom
-            if (rcTray.top == rcMonitor.top && rcFg.top >= rcTray.bottom - 2) {
-                return false;
-            }
-            // Taskbar at left: if hFg starts at or to the right of taskbar right
-            if (rcTray.left == rcMonitor.left && rcFg.left >= rcTray.right - 2) {
-                return false;
-            }
-            // Taskbar at right: if hFg ends at or to the left of taskbar left
-            if (rcTray.left > rcMonitor.left && rcFg.right <= rcTray.left + 2) {
-                return false;
-            }
-        }
+bool IsShellOrPopupClassForFs(HWND hWnd) {
+    if (!hWnd) return false;
+    WCHAR cls[128]{};
+    if (GetClassNameW(hWnd, cls, ARRAYSIZE(cls)) <= 0) return false;
+    if (_wcsicmp(cls, L"Progman") == 0 ||
+        _wcsicmp(cls, L"WorkerW") == 0 ||
+        _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+        _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        _wcsicmp(cls, L"ControlCenterWindow") == 0 ||
+        _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+        _wcsicmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
+        _wcsicmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+        _wcsicmp(cls, L"PopupHost") == 0 ||
+        _wcsicmp(cls, L"NativeHWNDHost") == 0 ||
+        wcsstr(cls, L"StartMenu") != nullptr ||
+        wcsstr(cls, L"Shell_") != nullptr ||
+        wcsstr(cls, L"Flyout") != nullptr ||
+        wcsstr(cls, L"VnLunar") != nullptr) {
+        return true;
     }
+    return false;
+}
 
-    // 4. Verify foreground window actually resides on THIS monitor before fullscreen checks
-    //    (prevents a fullscreen game on Monitor 1 from hiding Monitor 2's taskbar widgets)
+bool IsTrueFullscreenAppActiveUncached(HWND hTrayWnd, RECT const& rcMonitor) {
+    if (!hTrayWnd || !IsWindow(hTrayWnd)) return false;
     HMONITOR monTray = MonitorFromWindow(hTrayWnd, MONITOR_DEFAULTTONEAREST);
-    HMONITOR monFg = MonitorFromWindow(hFg, MONITOR_DEFAULTTONULL);
-    if (!monFg || monFg != monTray) return false;
+    if (!monTray) return false;
 
-    // 5. Direct3D Fullscreen check (exclusive mode on this monitor)
-    QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
-    if (SUCCEEDED(SHQueryUserNotificationState(&quns))) {
-        if (quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
+    // 1. Direct3D Exclusive Fullscreen check (fast path when foreground is on this monitor)
+    HWND hFg = GetForegroundWindow();
+    if (hFg && hFg != hTrayWnd && hFg != GetDesktopWindow() && hFg != GetShellWindow()) {
+        HMONITOR monFg = MonitorFromWindow(hFg, MONITOR_DEFAULTTONULL);
+        if (monFg && monFg == monTray) {
+            DWORD fgPid = 0;
+            GetWindowThreadProcessId(hFg, &fgPid);
+            if (!IsShellOrNonFullscreenProcess(fgPid) && !IsShellOrPopupClassForFs(hFg)) {
+                QUERY_USER_NOTIFICATION_STATE quns = QUNS_ACCEPTS_NOTIFICATIONS;
+                if (SUCCEEDED(SHQueryUserNotificationState(&quns)) && quns == QUNS_RUNNING_D3D_FULL_SCREEN) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // 2. Walk visible, non-cloaked top-level windows above this monitor's taskbar in Z-order.
+    //    Catches borderless games, Chrome/YouTube F11, UWP/WPF fullscreen, AND unfocused fullscreen on this monitor!
+    RECT rcTray{};
+    bool hasTrayRect = (GetWindowRect(hTrayWnd, &rcTray) != FALSE);
+    HWND hDesktop = GetDesktopWindow();
+    HWND hShell = GetShellWindow();
+
+    int steps = 0;
+    for (HWND hCur = GetWindow(hTrayWnd, GW_HWNDPREV);
+         hCur != nullptr && ++steps <= 64;
+         hCur = GetWindow(hCur, GW_HWNDPREV)) {
+        if (hCur == hDesktop || hCur == hShell) continue;
+        if (!IsWindowVisible(hCur) || IsIconic(hCur) || IsWindowCloakedByDwm(hCur)) continue;
+
+        LONG_PTR exStyle = GetWindowLongPtrW(hCur, GWL_EXSTYLE);
+        if (exStyle & WS_EX_TOOLWINDOW) continue;
+
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hCur, &pid);
+        if (IsShellOrNonFullscreenProcess(pid)) continue;
+        if (IsShellOrPopupClassForFs(hCur)) continue;
+
+        HMONITOR monCur = MonitorFromWindow(hCur, MONITOR_DEFAULTTONULL);
+        if (!monCur || monCur != monTray) continue;
+
+        // Exclude normal maximized windows with title bar / thick resize frame (so Auto-Hide still reveals taskbar cleanly)
+        LONG_PTR style = GetWindowLongPtrW(hCur, GWL_STYLE);
+        if ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) != 0) continue;
+
+        RECT rcCur{};
+        if (!GetWindowRect(hCur, &rcCur)) continue;
+        if (rcCur.left <= rcMonitor.left + 1 && rcCur.top <= rcMonitor.top + 1 &&
+            rcCur.right >= rcMonitor.right - 1 && rcCur.bottom >= rcMonitor.bottom - 1) {
+            if (hasTrayRect) {
+                RECT rcInter{};
+                if (!IntersectRect(&rcInter, &rcCur, &rcTray)) continue;
+            }
             return true;
         }
     }
 
-    // 6. Normal maximized windows (with caption or resizable border) cover 100% of rcMonitor when
-    // Taskbar Auto-Hide is enabled; NEVER treat them as fullscreen games!
-    LONG_PTR style = GetWindowLongPtrW(hFg, GWL_STYLE);
-    if ((style & WS_CAPTION) == WS_CAPTION || (style & WS_THICKFRAME) != 0) {
-        return false;
-    }
-
-    RECT rcFg{};
-    if (!GetWindowRect(hFg, &rcFg)) return false;
-    if (rcFg.left <= rcMonitor.left && rcFg.top <= rcMonitor.top &&
-        rcFg.right >= rcMonitor.right && rcFg.bottom >= rcMonitor.bottom) {
-        for (HWND hCur = hFg; hCur != nullptr; hCur = GetWindow(hCur, GW_HWNDNEXT)) {
-            if (hCur == hTrayWnd) return true;
-        }
-    }
     return false;
 }
 
@@ -5946,194 +6562,25 @@ bool IsTrayCoveringWidget(HWND hTrayWnd, HWND hWidget) {
 }
 
 void CALLBACK TrayWinEventProc(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LONG, DWORD, DWORD) {
-    if (g_shuttingDown) return;
-    if (idObject == OBJID_WINDOW && hwnd && hwnd == g_cachedPrimaryTrayHwnd.load()) {
-        if (g_sysMonitorWakeEvent) {
-            SetEvent(g_sysMonitorWakeEvent);
-        }
+    if (g_shuttingDown || idObject != OBJID_WINDOW || !hwnd) return;
+    if (hwnd == g_cachedPrimaryTrayHwnd.load(std::memory_order_relaxed)) {
+        SignalSysMonitorWake();
+        return;
+    }
+    AcquireSRWLockShared(&g_watchedTraysLock);
+    bool isSecTray = std::find(g_watchedSecondaryTrayHwnds.begin(), g_watchedSecondaryTrayHwnds.end(), hwnd) != g_watchedSecondaryTrayHwnds.end();
+    ReleaseSRWLockShared(&g_watchedTraysLock);
+    if (isSecTray) {
+        SignalSysMonitorWake();
     }
 }
 
-LRESULT CALLBACK StatsWidgetWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
-    switch (uMsg) {
-        case WM_MOUSEACTIVATE:
-            return MA_NOACTIVATE;
-
-        case WM_LBUTTONDOWN: {
-            SetCapture(hWnd);
-            g_isDraggingWidget = true;
-            g_draggedHwnd = hWnd;
-            GetCursorPos(&g_dragStartCursor);
-            if (hWnd == g_statsWidgetHwnd.load()) {
-                g_dragStartOffsetX = g_userOffsetX.load();
-            } else {
-                g_dragStartOffsetX = g_secUserOffsetX.load();
-            }
-            return 0;
-        }
-
-        case WM_MOUSEMOVE: {
-            if (g_isDraggingWidget && (wParam & MK_LBUTTON)) {
-                POINT pt{};
-                GetCursorPos(&pt);
-                int deltaX = pt.x - g_dragStartCursor.x;
-                if (g_draggedHwnd == g_statsWidgetHwnd.load()) {
-                    int baseX = g_cachedBaseDefaultX.load();
-                    int minX = g_cachedMinAllowedX.load();
-                    int maxX = g_cachedMaxAllowedX.load();
-                    int newOffset = g_dragStartOffsetX + deltaX;
-                    if (maxX >= minX && baseX > 0) {
-                        newOffset = std::clamp(newOffset, minX - baseX, maxX - baseX);
-                    } else {
-                        newOffset = std::clamp(newOffset, -8000, 8000);
-                    }
-                    if (newOffset != g_userOffsetX.exchange(newOffset)) {
-                        if (maxX >= minX && baseX > 0) {
-                            RECT rcWidget{};
-                            GetWindowRect(hWnd, &rcWidget);
-                            SetWindowPos(hWnd, nullptr, baseX + newOffset, rcWidget.top, 0, 0,
-                                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                        }
-                        if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
-                    }
-                } else {
-                    int baseX = g_cachedBaseDefaultSecX.load();
-                    int minX = g_cachedMinAllowedSecX.load();
-                    int maxX = g_cachedMaxAllowedSecX.load();
-                    int newOffset = g_dragStartOffsetX + deltaX;
-                    if (maxX >= minX) {
-                        newOffset = std::clamp(newOffset, minX - baseX, maxX - baseX);
-                    } else {
-                        newOffset = std::clamp(newOffset, -8000, 8000);
-                    }
-                    if (newOffset != g_secUserOffsetX.exchange(newOffset)) {
-                        RECT rcWidget{};
-                        GetWindowRect(hWnd, &rcWidget);
-                        SetWindowPos(hWnd, nullptr, baseX + newOffset, rcWidget.top, 0, 0,
-                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                        if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
-                    }
-                }
-            }
-            return 0;
-        }
-
-        case WM_LBUTTONUP: {
-            if (g_isDraggingWidget) {
-                ReleaseCapture();
-                g_isDraggingWidget = false;
-                if (g_draggedHwnd == g_statsWidgetHwnd.load()) {
-                    SavePersistedOffsetX(g_userOffsetX.load());
-                } else {
-                    SavePersistedSecOffsetX(g_secUserOffsetX.load());
-                }
-                g_draggedHwnd = nullptr;
-            }
-            return 0;
-        }
-
-        case WM_CAPTURECHANGED: {
-            if (g_isDraggingWidget) {
-                g_isDraggingWidget = false;
-                if (g_draggedHwnd == g_statsWidgetHwnd.load()) {
-                    SavePersistedOffsetX(g_userOffsetX.load());
-                } else if (g_draggedHwnd) {
-                    SavePersistedSecOffsetX(g_secUserOffsetX.load());
-                }
-                g_draggedHwnd = nullptr;
-            }
-            return 0;
-        }
-
-        case WM_LBUTTONDBLCLK: {
-            ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
-            return 0;
-        }
-
-        case WM_RBUTTONUP: {
-            ModSettings s = GetSettings();
-            bool vi = UseVietnameseLabels(s);
-            HMENU hMenu = CreatePopupMenu();
-            if (hMenu) {
-                AppendMenuW(hMenu, MF_STRING | (s.showCpuStats ? MF_CHECKED : MF_UNCHECKED), 101,
-                            vi ? L"Hiển thị % CPU" : L"Show CPU %");
-                AppendMenuW(hMenu, MF_STRING | (s.showGpuStats ? MF_CHECKED : MF_UNCHECKED), 102,
-                            vi ? L"Hiển thị % GPU" : L"Show GPU %");
-                AppendMenuW(hMenu, MF_STRING | (s.showRamStats ? MF_CHECKED : MF_UNCHECKED), 103,
-                            vi ? L"Hiển thị RAM" : L"Show RAM");
-                AppendMenuW(hMenu, MF_STRING | (s.showNetStats ? MF_CHECKED : MF_UNCHECKED), 104,
-                            vi ? L"Hiển thị tốc độ Mạng (↓/↑)" : L"Show Network Speed (↓/↑)");
-                WCHAR pingMenuText[80]{};
-                WCHAR ipStr[40]{};
-                FormatPingTargetLabel(g_activePingTargetIp.load(), ipStr, ARRAYSIZE(ipStr));
-                _snwprintf_s(pingMenuText, _TRUNCATE, vi ? L"Hiển thị Ping mạng (%s)" : L"Show Network Ping (%s)", ipStr);
-                AppendMenuW(hMenu, MF_STRING | (s.showPingStats ? MF_CHECKED : MF_UNCHECKED), 108, pingMenuText);
-                AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(hMenu, MF_STRING, 105,
-                            vi ? L"↺ Đặt lại vị trí mặc định" : L"↺ Reset Default Position");
-                AppendMenuW(hMenu, MF_STRING, 106,
-                            vi ? L"🖥 Mở Task Manager (Nhấp đúp)" : L"🖥 Open Task Manager (Double-click)");
-                AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(hMenu, MF_STRING, 107,
-                            vi ? L"✕ Ẩn khung thông số hệ thống" : L"✕ Hide System Monitor");
-
-                POINT pt{};
-                GetCursorPos(&pt);
-                g_isContextMenuOpen = true;
-                SetForegroundWindow(hWnd);
-                UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
-                                          pt.x, pt.y, 0, hWnd, nullptr);
-                PostMessageW(hWnd, WM_NULL, 0, 0);
-                DestroyMenu(hMenu);
-                g_isContextMenuOpen = false;
-
-                if (cmd >= 101 && cmd <= 108) {
-                    if (cmd == 105) {
-                        if (hWnd == g_statsWidgetHwnd.load()) {
-                            g_userOffsetX = 0;
-                            SavePersistedOffsetX(0);
-                        } else {
-                            g_secUserOffsetX = 0;
-                            SavePersistedSecOffsetX(0);
-                        }
-                    } else if (cmd == 106) {
-                        ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
-                    } else {
-                        std::lock_guard<std::mutex> lock(g_settingsMutex);
-                        if (cmd == 101) {
-                            g_settings.showCpuStats = !g_settings.showCpuStats;
-                            PersistToggleToStandaloneRegistry(L"showCpuStats", g_settings.showCpuStats);
-                        } else if (cmd == 102) {
-                            g_settings.showGpuStats = !g_settings.showGpuStats;
-                            PersistToggleToStandaloneRegistry(L"showGpuStats", g_settings.showGpuStats);
-                        } else if (cmd == 103) {
-                            g_settings.showRamStats = !g_settings.showRamStats;
-                            PersistToggleToStandaloneRegistry(L"showRamStats", g_settings.showRamStats);
-                        } else if (cmd == 104) {
-                            g_settings.showNetStats = !g_settings.showNetStats;
-                            PersistToggleToStandaloneRegistry(L"showNetStats", g_settings.showNetStats);
-                        } else if (cmd == 108) {
-                            g_settings.showPingStats = !g_settings.showPingStats;
-                            PersistToggleToStandaloneRegistry(L"showPingStats", g_settings.showPingStats);
-                        } else if (cmd == 107) {
-                            g_settings.enableTaskbarSystemStats = false;
-                            PersistToggleToStandaloneRegistry(L"enableTaskbarSystemStats", false);
-                        }
-                    }
-                    if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
-                }
-            }
-            return 0;
-        }
-    }
-    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
-}
+LRESULT CALLBACK StatsWidgetWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);
 
 constexpr PCWSTR kSecondaryTrayWidgetClassName = L"VnLunarSecondaryTaskbarTrayWnd";
 
 std::atomic<float> g_liveMasterVolume{0.5f};
 std::atomic<bool> g_liveMasterMuted{false};
-std::atomic<ULONGLONG> g_volumeOsdExpiryTick{0};
 std::atomic<bool> g_hasActiveWifi{false};
 std::atomic<bool> g_hasActiveEthernet{false};
 std::atomic<bool> g_hasActiveNetwork{false};
@@ -6150,6 +6597,7 @@ public:
         return static_cast<ULONG>(r);
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
         if (riid == __uuidof(IUnknown) || riid == __uuidof(IAudioEndpointVolumeCallback)) {
             *ppv = static_cast<IAudioEndpointVolumeCallback*>(this);
             AddRef();
@@ -6162,9 +6610,7 @@ public:
         if (pNotify) {
             g_liveMasterVolume.store(pNotify->fMasterVolume);
             g_liveMasterMuted.store(pNotify->bMuted != FALSE);
-            if (g_sysMonitorWakeEvent) {
-                SetEvent(g_sysMonitorWakeEvent);
-            }
+            SignalSysMonitorWake();
         }
         return S_OK;
     }
@@ -6185,6 +6631,7 @@ public:
         return r;
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, VOID** ppv) override {
+        if (!ppv) return E_POINTER;
         if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
             AddRef();
             *ppv = static_cast<IMMNotificationClient*>(this);
@@ -6195,23 +6642,23 @@ public:
     }
     HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
         g_audioDefaultDeviceChanged.store(true);
-        if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+        SignalSysMonitorWake();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override {
         g_audioDefaultDeviceChanged.store(true);
-        if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+        SignalSysMonitorWake();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
         g_audioDefaultDeviceChanged.store(true);
-        if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+        SignalSysMonitorWake();
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
         if (flow == eRender && role == eConsole) {
             g_audioDefaultDeviceChanged.store(true);
-            if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+            SignalSysMonitorWake();
         }
         return S_OK;
     }
@@ -6288,44 +6735,77 @@ void UninitAudioEndpoint() {
     }
 }
 
+constexpr HRESULT kAudclntEDeviceInvalidated = static_cast<HRESULT>(0x88890004L);
+
 void AdjustMasterVolume(float delta) {
     if (!g_audioEndpointVolume) InitAudioEndpoint();
-    if (g_audioEndpointVolume) {
+    for (int attempt = 0; attempt < 2 && g_audioEndpointVolume; ++attempt) {
         float cur = 0.0f;
-        if (SUCCEEDED(g_audioEndpointVolume->GetMasterVolumeLevelScalar(&cur))) {
+        HRESULT hr = g_audioEndpointVolume->GetMasterVolumeLevelScalar(&cur);
+        if (hr == kAudclntEDeviceInvalidated && attempt == 0) {
+            RebindAudioEndpointVolume();
+            continue;
+        }
+        if (SUCCEEDED(hr)) {
             float next = std::clamp(cur + delta, 0.0f, 1.0f);
-            g_audioEndpointVolume->SetMasterVolumeLevelScalar(next, nullptr);
+            hr = g_audioEndpointVolume->SetMasterVolumeLevelScalar(next, nullptr);
+            if (hr == kAudclntEDeviceInvalidated && attempt == 0) {
+                RebindAudioEndpointVolume();
+                continue;
+            }
+            if (SUCCEEDED(hr)) {
+                if (next > 0.001f && g_liveMasterMuted.load()) {
+                    g_audioEndpointVolume->SetMute(FALSE, nullptr);
+                    g_liveMasterMuted.store(false);
+                }
+                g_liveMasterVolume.store(next);
+            }
+        }
+        break;
+    }
+}
+
+void SetMasterVolumeScalar(float scalar) {
+    if (!g_audioEndpointVolume) InitAudioEndpoint();
+    float next = std::clamp(scalar, 0.0f, 1.0f);
+    for (int attempt = 0; attempt < 2 && g_audioEndpointVolume; ++attempt) {
+        HRESULT hr = g_audioEndpointVolume->SetMasterVolumeLevelScalar(next, nullptr);
+        if (hr == kAudclntEDeviceInvalidated && attempt == 0) {
+            RebindAudioEndpointVolume();
+            continue;
+        }
+        if (SUCCEEDED(hr)) {
             if (next > 0.001f && g_liveMasterMuted.load()) {
                 g_audioEndpointVolume->SetMute(FALSE, nullptr);
                 g_liveMasterMuted.store(false);
             }
             g_liveMasterVolume.store(next);
         }
-    }
-}
-
-void SetMasterVolumeScalar(float scalar) {
-    if (!g_audioEndpointVolume) InitAudioEndpoint();
-    if (g_audioEndpointVolume) {
-        float next = std::clamp(scalar, 0.0f, 1.0f);
-        g_audioEndpointVolume->SetMasterVolumeLevelScalar(next, nullptr);
-        if (next > 0.001f && g_liveMasterMuted.load()) {
-            g_audioEndpointVolume->SetMute(FALSE, nullptr);
-            g_liveMasterMuted.store(false);
-        }
-        g_liveMasterVolume.store(next);
+        break;
     }
 }
 
 void ToggleMasterMute() {
     if (!g_audioEndpointVolume) InitAudioEndpoint();
-    if (g_audioEndpointVolume) {
+    for (int attempt = 0; attempt < 2 && g_audioEndpointVolume; ++attempt) {
         BOOL curMuted = FALSE;
-        if (SUCCEEDED(g_audioEndpointVolume->GetMute(&curMuted))) {
-            BOOL nextMuted = !curMuted;
-            g_audioEndpointVolume->SetMute(nextMuted, nullptr);
-            g_liveMasterMuted.store(nextMuted != FALSE);
+        HRESULT hr = g_audioEndpointVolume->GetMute(&curMuted);
+        if (hr == kAudclntEDeviceInvalidated && attempt == 0) {
+            RebindAudioEndpointVolume();
+            continue;
         }
+        if (SUCCEEDED(hr)) {
+            BOOL nextMuted = !curMuted;
+            hr = g_audioEndpointVolume->SetMute(nextMuted, nullptr);
+            if (hr == kAudclntEDeviceInvalidated && attempt == 0) {
+                RebindAudioEndpointVolume();
+                continue;
+            }
+            if (SUCCEEDED(hr)) {
+                g_liveMasterMuted.store(nextMuted != FALSE);
+            }
+        }
+        break;
     }
 }
 
@@ -6379,7 +6859,7 @@ float QueryAudioDevicePeakValue(const std::wstring& deviceId) {
     IMMDevice* pDev = nullptr;
     if (SUCCEEDED(pEnum->GetDevice(deviceId.c_str(), &pDev)) && pDev) {
         IVnAudioMeterInformation* pMeter = nullptr;
-        if (SUCCEEDED(pDev->Activate(kIidAudioMeterInformation, CLSCTX_ALL, nullptr, (void**)&pMeter)) && pMeter) {
+        if (SUCCEEDED(pDev->Activate(kIidAudioMeterInformation, CLSCTX_INPROC_SERVER, nullptr, (void**)&pMeter)) && pMeter) {
             float v = 0.0f;
             if (SUCCEEDED(pMeter->GetPeakValue(&v))) {
                 peak = v;
@@ -6417,9 +6897,100 @@ bool ContainsCaseInsensitive(const std::wstring& hay, const std::wstring& needle
     return false;
 }
 
+bool VerifyExeAuthenticodeCached(const std::wstring& exePath) {
+    if (exePath.empty()) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(exePath.c_str(), GetFileExInfoStandard, &fad)) return false;
+
+    static std::mutex s_cacheMutex;
+    static std::wstring s_cachedPath;
+    static FILETIME s_cachedMtime{};
+    static bool s_cachedValid = false;
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        if (s_cachedPath == exePath &&
+            s_cachedMtime.dwLowDateTime == fad.ftLastWriteTime.dwLowDateTime &&
+            s_cachedMtime.dwHighDateTime == fad.ftLastWriteTime.dwHighDateTime) {
+            return s_cachedValid;
+        }
+    }
+
+    bool verified = false;
+    struct WinTrustFileInfoMin {
+        DWORD cbStruct;
+        LPCWSTR pcwszFilePath;
+        HANDLE hFile;
+        GUID* pgKnownSubject;
+    };
+    struct WinTrustDataMin {
+        DWORD cbStruct;
+        LPVOID pPolicyCallbackData;
+        LPVOID pSIPClientData;
+        DWORD dwUIChoice;
+        DWORD fdwRevocationChecks;
+        DWORD dwUnionChoice;
+        WinTrustFileInfoMin* pFile;
+        DWORD dwStateAction;
+        HANDLE hWVTStateData;
+        WCHAR* pwszURLReference;
+        DWORD dwProvFlags;
+        DWORD dwUIContext;
+        LPVOID pSignatureSettings;
+    };
+    using WinVerifyTrust_t = LONG(WINAPI*)(HWND, GUID*, LPVOID);
+    HMODULE hWinTrust = LoadLibraryExW(L"wintrust.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (hWinTrust) {
+        auto pWinVerifyTrust = reinterpret_cast<WinVerifyTrust_t>(GetProcAddress(hWinTrust, "WinVerifyTrust"));
+        if (pWinVerifyTrust) {
+            GUID actionGuid = { 0x00AAC56B, 0xCD44, 0x11d0, { 0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE } };
+            WinTrustFileInfoMin fileInfo{};
+            fileInfo.cbStruct = sizeof(fileInfo);
+            fileInfo.pcwszFilePath = exePath.c_str();
+
+            WinTrustDataMin wtData{};
+            wtData.cbStruct = sizeof(wtData);
+            wtData.dwUIChoice = 2; // WTD_UI_NONE
+            wtData.fdwRevocationChecks = 0; // WTD_REVOKE_NONE
+            wtData.dwUnionChoice = 1; // WTD_CHOICE_FILE
+            wtData.pFile = &fileInfo;
+            wtData.dwStateAction = 1; // WTD_STATEACTION_VERIFY
+            wtData.dwProvFlags = 0x00001000; // WTD_CACHE_ONLY_URL_RETRIEVAL
+
+            LONG status = pWinVerifyTrust(nullptr, &actionGuid, &wtData);
+            verified = (status == ERROR_SUCCESS);
+
+            wtData.dwStateAction = 2; // WTD_STATEACTION_CLOSE
+            pWinVerifyTrust(nullptr, &actionGuid, &wtData);
+        }
+        FreeLibrary(hWinTrust);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(s_cacheMutex);
+        s_cachedPath = exePath;
+        s_cachedMtime = fad.ftLastWriteTime;
+        s_cachedValid = verified;
+    }
+    return verified;
+}
+
+bool IsPathUnderKnownFolder(const std::wstring& fullPath, REFKNOWNFOLDERID folderId) {
+    PWSTR pDir = nullptr;
+    if (FAILED(SHGetKnownFolderPath(folderId, 0, nullptr, &pDir)) || !pDir) return false;
+    std::wstring dir(pDir);
+    CoTaskMemFree(pDir);
+    if (dir.empty()) return false;
+    if (dir.back() != L'\\') dir.push_back(L'\\');
+    if (fullPath.size() <= dir.size()) return false;
+    return _wcsnicmp(fullPath.c_str(), dir.c_str(), dir.size()) == 0;
+}
+
 void FindRunningFxSoundProcess(DWORD& outPid, std::wstring& outExePath) {
     outPid = 0;
     outExePath.clear();
+    DWORD mySession = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &mySession)) return;
+
     HANDLE hSnap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (hSnap == INVALID_HANDLE_VALUE) return;
     PROCESSENTRY32W pe{};
@@ -6427,16 +6998,29 @@ void FindRunningFxSoundProcess(DWORD& outPid, std::wstring& outExePath) {
     if (Process32FirstW(hSnap, &pe)) {
         do {
             if (_wcsicmp(pe.szExeFile, L"FxSound.exe") == 0) {
-                outPid = pe.th32ProcessID;
-                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-                if (hProc) {
-                    WCHAR buf[MAX_PATH]{};
-                    DWORD sz = ARRAYSIZE(buf);
-                    if (QueryFullProcessImageNameW(hProc, 0, buf, &sz)) {
-                        outExePath = buf;
-                    }
-                    CloseHandle(hProc);
+                DWORD procSession = 0;
+                if (!ProcessIdToSessionId(pe.th32ProcessID, &procSession) || procSession != mySession) {
+                    continue;
                 }
+                HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                if (!hProc) continue;
+                WCHAR buf[1024]{};
+                DWORD sz = ARRAYSIZE(buf);
+                std::wstring candidatePath;
+                if (QueryFullProcessImageNameW(hProc, 0, buf, &sz) && sz > 0) {
+                    candidatePath.assign(buf, sz);
+                }
+                CloseHandle(hProc);
+                if (candidatePath.empty()) continue;
+                if (!IsPathUnderKnownFolder(candidatePath, FOLDERID_ProgramFiles) &&
+                    !IsPathUnderKnownFolder(candidatePath, FOLDERID_ProgramFilesX86)) {
+                    continue;
+                }
+                if (!VerifyExeAuthenticodeCached(candidatePath)) {
+                    continue;
+                }
+                outPid = pe.th32ProcessID;
+                outExePath = std::move(candidatePath);
                 break;
             }
         } while (Process32NextW(hSnap, &pe));
@@ -6447,7 +7031,7 @@ void FindRunningFxSoundProcess(DWORD& outPid, std::wstring& outExePath) {
 int GetProcessAudioSessionState(IMMDevice* pDev, DWORD targetPid) {
     if (!pDev || targetPid == 0) return 0;
     IAudioSessionManager2* pMgr = nullptr;
-    if (FAILED(pDev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, (void**)&pMgr)) || !pMgr) {
+    if (FAILED(pDev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_INPROC_SERVER, nullptr, (void**)&pMgr)) || !pMgr) {
         return 0;
     }
     int bestState = 0; // 0=none, 1=inactive, 2=active
@@ -6483,36 +7067,76 @@ int GetProcessAudioSessionState(IMMDevice* pDev, DWORD targetPid) {
     return bestState;
 }
 
-std::wstring UnescapeBasicXmlEntities(std::wstring s) {
-    auto rep = [&](PCWSTR from, PCWSTR to) {
-        size_t flen = wcslen(from);
-        size_t tlen = wcslen(to);
-        size_t pos = 0;
-        while ((pos = s.find(from, pos)) != std::wstring::npos) {
-            s.replace(pos, flen, to, tlen);
-            pos += tlen;
+std::wstring UnescapeBasicXmlEntities(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'&') {
+            size_t semi = s.find(L';', i + 1);
+            if (semi != std::wstring::npos && semi - i <= 10) {
+                std::wstring ent = s.substr(i + 1, semi - i - 1);
+                if (ent == L"quot") { out.push_back(L'\"'); i = semi; continue; }
+                if (ent == L"apos") { out.push_back(L'\''); i = semi; continue; }
+                if (ent == L"lt")   { out.push_back(L'<');  i = semi; continue; }
+                if (ent == L"gt")   { out.push_back(L'>');  i = semi; continue; }
+                if (ent == L"amp")  { out.push_back(L'&');  i = semi; continue; }
+                if (ent.size() >= 2 && ent[0] == L'#') {
+                    uint32_t cp = 0;
+                    bool ok = true;
+                    if (ent[1] == L'x' || ent[1] == L'X') {
+                        if (ent.size() < 3) ok = false;
+                        for (size_t k = 2; k < ent.size() && ok; ++k) {
+                            wchar_t c = ent[k];
+                            cp <<= 4;
+                            if (c >= L'0' && c <= L'9') cp |= static_cast<uint32_t>(c - L'0');
+                            else if (c >= L'a' && c <= L'f') cp |= static_cast<uint32_t>(c - L'a' + 10);
+                            else if (c >= L'A' && c <= L'F') cp |= static_cast<uint32_t>(c - L'A' + 10);
+                            else ok = false;
+                        }
+                    } else {
+                        for (size_t k = 1; k < ent.size() && ok; ++k) {
+                            wchar_t c = ent[k];
+                            if (c >= L'0' && c <= L'9') cp = cp * 10 + static_cast<uint32_t>(c - L'0');
+                            else ok = false;
+                        }
+                    }
+                    if (ok && cp > 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+                        if (cp <= 0xFFFF) {
+                            out.push_back(static_cast<wchar_t>(cp));
+                        } else {
+                            cp -= 0x10000;
+                            out.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
+                            out.push_back(static_cast<wchar_t>(0xDC00 + (cp & 0x3FF)));
+                        }
+                        i = semi;
+                        continue;
+                    }
+                }
+            }
         }
-    };
-    rep(L"&quot;", L"\"");
-    rep(L"&apos;", L"'");
-    rep(L"&lt;", L"<");
-    rep(L"&gt;", L">");
-    rep(L"&amp;", L"&");
-    rep(L"&#13;", L"\r");
-    rep(L"&#10;", L"\n");
-    return s;
+        out.push_back(s[i]);
+    }
+    return out;
 }
 
 std::wstring ExtractXmlAttrVal(const std::wstring& xml, const std::wstring& keyName) {
     std::wstring marker = L"name=\"" + keyName + L"\"";
-    size_t pos = xml.find(marker);
-    if (pos == std::wstring::npos) return L"";
-    size_t valPos = xml.find(L"val=\"", pos);
-    if (valPos == std::wstring::npos) return L"";
-    valPos += 5;
-    size_t endPos = xml.find(L'\"', valPos);
-    if (endPos == std::wstring::npos) return L"";
-    return UnescapeBasicXmlEntities(xml.substr(valPos, endPos - valPos));
+    size_t pos = 0;
+    while ((pos = xml.find(marker, pos)) != std::wstring::npos) {
+        size_t tagStart = xml.rfind(L'<', pos);
+        size_t tagEnd = xml.find(L'>', pos + marker.size());
+        if (tagStart == std::wstring::npos || tagEnd == std::wstring::npos) break;
+        size_t valPos = xml.find(L"val=\"", tagStart);
+        if (valPos != std::wstring::npos && valPos < tagEnd) {
+            valPos += 5;
+            size_t endPos = xml.find(L'\"', valPos);
+            if (endPos != std::wstring::npos && endPos < tagEnd) {
+                return UnescapeBasicXmlEntities(xml.substr(valPos, endPos - valPos));
+            }
+        }
+        pos = tagEnd + 1;
+    }
+    return L"";
 }
 
 struct FxSoundDevicePresetEntry {
@@ -6521,32 +7145,77 @@ struct FxSoundDevicePresetEntry {
     std::wstring preset;
 };
 
-std::wstring ExtractJsonStringField(const std::wstring& obj, const std::wstring& key) {
-    std::wstring marker = L"\"" + key + L"\"";
-    size_t pos = obj.find(marker);
-    if (pos == std::wstring::npos) return L"";
-    pos += marker.size();
-    size_t colon = obj.find(L':', pos);
-    if (colon == std::wstring::npos) return L"";
-    size_t q1 = obj.find(L'\"', colon + 1);
-    if (q1 == std::wstring::npos) return L"";
-    std::wstring out;
-    for (size_t i = q1 + 1; i < obj.size(); ++i) {
-        wchar_t ch = obj[i];
-        if (ch == L'\\' && i + 1 < obj.size()) {
-            wchar_t nxt = obj[++i];
+static bool ParseJsonStringLiteral(const std::wstring& s, size_t& i, std::wstring& out) {
+    out.clear();
+    if (i >= s.size() || s[i] != L'\"') return false;
+    ++i;
+    while (i < s.size()) {
+        wchar_t ch = s[i++];
+        if (ch == L'\"') return true;
+        if (ch == L'\\' && i < s.size()) {
+            wchar_t nxt = s[i++];
             if (nxt == L'\"' || nxt == L'\\' || nxt == L'/') out.push_back(nxt);
+            else if (nxt == L'b') out.push_back(L'\b');
+            else if (nxt == L'f') out.push_back(L'\f');
             else if (nxt == L'n') out.push_back(L'\n');
             else if (nxt == L'r') out.push_back(L'\r');
             else if (nxt == L't') out.push_back(L'\t');
-            else out.push_back(nxt);
-        } else if (ch == L'\"') {
-            break;
+            else if (nxt == L'u' && i + 4 <= s.size()) {
+                uint16_t u = 0;
+                bool hexOk = true;
+                for (int k = 0; k < 4; ++k) {
+                    wchar_t h = s[i + k];
+                    u <<= 4;
+                    if (h >= L'0' && h <= L'9') u |= static_cast<uint16_t>(h - L'0');
+                    else if (h >= L'a' && h <= L'f') u |= static_cast<uint16_t>(h - L'a' + 10);
+                    else if (h >= L'A' && h <= L'F') u |= static_cast<uint16_t>(h - L'A' + 10);
+                    else { hexOk = false; break; }
+                }
+                if (hexOk) {
+                    if (u != 0) out.push_back(static_cast<wchar_t>(u));
+                    i += 4;
+                }
+            } else {
+                out.push_back(nxt);
+            }
         } else {
             out.push_back(ch);
         }
     }
-    return out;
+    return false;
+}
+
+static void SkipJsonWhitespace(const std::wstring& s, size_t& i) {
+    while (i < s.size() && (s[i] == L' ' || s[i] == L'\t' || s[i] == L'\r' || s[i] == L'\n')) ++i;
+}
+
+static void SkipJsonValue(const std::wstring& s, size_t& i) {
+    SkipJsonWhitespace(s, i);
+    if (i >= s.size()) return;
+    if (s[i] == L'\"') {
+        std::wstring dummy;
+        ParseJsonStringLiteral(s, i, dummy);
+    } else if (s[i] == L'{' || s[i] == L'[') {
+        wchar_t openCh = s[i], closeCh = (openCh == L'{') ? L'}' : L']';
+        int depth = 0;
+        bool inStr = false;
+        while (i < s.size()) {
+            wchar_t c = s[i++];
+            if (inStr) {
+                if (c == L'\\' && i < s.size()) ++i;
+                else if (c == L'\"') inStr = false;
+            } else {
+                if (c == L'\"') inStr = true;
+                else if (c == openCh) ++depth;
+                else if (c == closeCh && --depth == 0) break;
+            }
+        }
+    } else {
+        while (i < s.size() && s[i] != L',' && s[i] != L'}' && s[i] != L']' &&
+               s[i] != L' ' && s[i] != L'\t' && s[i] != L'\r' && s[i] != L'\n') {
+            ++i;
+        }
+    }
 }
 
 void ParseFxSoundDeviceConfigs(const std::wstring& json, std::vector<FxSoundDevicePresetEntry>& outPresets) {
@@ -6580,11 +7249,30 @@ void ParseFxSoundDeviceConfigs(const std::wstring& json, std::vector<FxSoundDevi
             }
         }
         if (close == std::wstring::npos) break;
-        std::wstring block = json.substr(open, close - open + 1);
         FxSoundDevicePresetEntry entry{};
-        entry.deviceId = ExtractJsonStringField(block, L"device_id");
-        entry.deviceName = ExtractJsonStringField(block, L"device_name");
-        entry.preset = ExtractJsonStringField(block, L"preset");
+        size_t idx = open + 1;
+        while (idx < close) {
+            SkipJsonWhitespace(json, idx);
+            if (idx >= close) break;
+            if (json[idx] == L',') { ++idx; continue; }
+            if (json[idx] != L'\"') { ++idx; continue; }
+            std::wstring key;
+            if (!ParseJsonStringLiteral(json, idx, key)) break;
+            SkipJsonWhitespace(json, idx);
+            if (idx >= close || json[idx] != L':') break;
+            ++idx;
+            SkipJsonWhitespace(json, idx);
+            if (idx < close && json[idx] == L'\"') {
+                std::wstring val;
+                if (ParseJsonStringLiteral(json, idx, val)) {
+                    if (key == L"device_id") entry.deviceId = std::move(val);
+                    else if (key == L"device_name") entry.deviceName = std::move(val);
+                    else if (key == L"preset") entry.preset = std::move(val);
+                }
+            } else {
+                SkipJsonValue(json, idx);
+            }
+        }
         if (!entry.preset.empty() && (!entry.deviceId.empty() || !entry.deviceName.empty())) {
             outPresets.push_back(std::move(entry));
         }
@@ -6600,10 +7288,37 @@ void ReadFxSoundSettings(std::wstring& outDeviceId,
     outDeviceName.clear();
     outPowerOn = true;
     outPresets.clear();
-    WCHAR path[MAX_PATH]{};
-    if (ExpandEnvironmentStringsW(L"%APPDATA%\\FxSound\\FxSound.settings", path, ARRAYSIZE(path)) == 0) return;
 
-    HANDLE hFile = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    PWSTR pAppData = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &pAppData)) || !pAppData) return;
+    std::wstring path = std::wstring(pAppData) + L"\\FxSound\\FxSound.settings";
+    CoTaskMemFree(pAppData);
+
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return;
+
+    static FILETIME s_lastMtime{};
+    static DWORD s_lastSizeLow = 0;
+    static DWORD s_lastSizeHigh = 0;
+    static bool s_hasCache = false;
+    static std::wstring s_cachedDevId;
+    static std::wstring s_cachedDevName;
+    static bool s_cachedPowerOn = true;
+    static std::vector<FxSoundDevicePresetEntry> s_cachedPresets;
+
+    if (s_hasCache &&
+        s_lastMtime.dwLowDateTime == fad.ftLastWriteTime.dwLowDateTime &&
+        s_lastMtime.dwHighDateTime == fad.ftLastWriteTime.dwHighDateTime &&
+        s_lastSizeLow == fad.nFileSizeLow &&
+        s_lastSizeHigh == fad.nFileSizeHigh) {
+        outDeviceId = s_cachedDevId;
+        outDeviceName = s_cachedDevName;
+        outPowerOn = s_cachedPowerOn;
+        outPresets = s_cachedPresets;
+        return;
+    }
+
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) return;
 
@@ -6624,34 +7339,82 @@ void ReadFxSoundSettings(std::wstring& outDeviceId,
                 if (!devConfigs.empty()) {
                     ParseFxSoundDeviceConfigs(devConfigs, outPresets);
                 }
+                s_lastMtime = fad.ftLastWriteTime;
+                s_lastSizeLow = fad.nFileSizeLow;
+                s_lastSizeHigh = fad.nFileSizeHigh;
+                s_cachedDevId = outDeviceId;
+                s_cachedDevName = outDeviceName;
+                s_cachedPowerOn = outPowerOn;
+                s_cachedPresets = outPresets;
+                s_hasCache = true;
             }
         }
     }
     CloseHandle(hFile);
 }
 
+static std::wstring QuoteWin32Arg(const std::wstring& arg) {
+    std::wstring out;
+    out.reserve(arg.size() + 4);
+    out.push_back(L'\"');
+    size_t backslashes = 0;
+    for (wchar_t ch : arg) {
+        if (ch == L'\\') {
+            ++backslashes;
+        } else if (ch == L'\"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out.push_back(L'\"');
+            backslashes = 0;
+        } else {
+            if (backslashes > 0) {
+                out.append(backslashes, L'\\');
+                backslashes = 0;
+            }
+            out.push_back(ch);
+        }
+    }
+    if (backslashes > 0) out.append(backslashes * 2, L'\\');
+    out.push_back(L'\"');
+    return out;
+}
+
 bool SwitchFxSoundOutputDevice(const std::wstring& fxExePath,
                                const std::wstring& deviceName,
                                const std::wstring& presetName) {
     if (fxExePath.empty() || deviceName.empty()) return false;
-    auto stripQuotes = [](std::wstring s) {
-        s.erase(std::remove(s.begin(), s.end(), L'\"'), s.end());
-        return s;
+    auto sanitizeArg = [](const std::wstring& s) {
+        std::wstring clean;
+        clean.reserve(std::min<size_t>(s.size(), 512));
+        for (wchar_t ch : s) {
+            if (ch == L'\0' || ch == L'\r' || ch == L'\n') continue;
+            clean.push_back(ch);
+            if (clean.size() >= 512) break;
+        }
+        return clean;
     };
-    std::wstring cleanDev = stripQuotes(deviceName);
-    std::wstring cleanPreset = stripQuotes(presetName);
-    std::wstring cmdLine = L"\"" + fxExePath + L"\" --output=\"" + cleanDev + L"\"";
+    std::wstring cleanDev = sanitizeArg(deviceName);
+    if (cleanDev.empty()) return false;
+    std::wstring cleanPreset = sanitizeArg(presetName);
+
+    std::wstring cmdLine = QuoteWin32Arg(fxExePath) + L" " + QuoteWin32Arg(L"--output=" + cleanDev);
     if (!cleanPreset.empty() && _wcsicmp(cleanPreset.c_str(), L"None") != 0) {
-        cmdLine += L" --preset=\"" + cleanPreset + L"\"";
+        cmdLine += L" " + QuoteWin32Arg(L"--preset=" + cleanPreset);
     }
     cmdLine += L" --run_minimized";
+
+    std::wstring workDir;
+    size_t slash = fxExePath.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 0) {
+        workDir = fxExePath.substr(0, slash);
+    }
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi{};
     if (!CreateProcessW(fxExePath.c_str(), cmdLine.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                        CREATE_NO_WINDOW, nullptr, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi)) {
         return false;
     }
     CloseHandle(pi.hThread);
@@ -6807,13 +7570,17 @@ void EnumerateAudioOutputDevices(std::vector<AudioOutputDeviceItem>& outDevices,
 bool SetDefaultAudioOutputDevice(const std::wstring& deviceId) {
     if (deviceId.empty()) return false;
     IPolicyConfig* pPolicy = nullptr;
-    HRESULT hr = CoCreateInstance(kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
+    HRESULT hr = CoCreateInstance(kClsidPolicyConfigClient, nullptr, CLSCTX_INPROC_SERVER,
                                   kIidIPolicyConfig, reinterpret_cast<void**>(&pPolicy));
     if (FAILED(hr) || !pPolicy) return false;
 
-    pPolicy->SetDefaultEndpoint(deviceId.c_str(), eConsole);
-    pPolicy->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+    HRESULT hr1 = pPolicy->SetDefaultEndpoint(deviceId.c_str(), eConsole);
+    HRESULT hr2 = pPolicy->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
     pPolicy->Release();
+
+    if (FAILED(hr1) && FAILED(hr2)) {
+        return false;
+    }
 
     RebindAudioEndpointVolume();
     return true;
@@ -6823,15 +7590,21 @@ bool SetDefaultAudioOutputDevice(const std::wstring& deviceId) {
 struct WifiNetworkItem {
     std::wstring ssid;
     std::wstring profileName;
+    DOT11_SSID rawSsid{};
+    DOT11_AUTH_ALGORITHM defaultAuthAlgo = DOT11_AUTH_ALGO_80211_OPEN;
+    DOT11_CIPHER_ALGORITHM defaultCipherAlgo = DOT11_CIPHER_ALGO_NONE;
+    DOT11_BSS_TYPE bssType = dot11_BSS_type_infrastructure;
     ULONG signalQuality = 0;
     bool isConnected = false;
     bool hasProfile = false;
     bool isSecured = false;
+    bool isEnterprise = false;
     GUID ifaceGuid{};
 };
 
 struct WlanApiFuncs {
     HMODULE hMod = nullptr;
+    bool loaded = false;
     using WlanOpenHandle_t = DWORD(WINAPI*)(DWORD, PVOID, PDWORD, PHANDLE);
     using WlanCloseHandle_t = DWORD(WINAPI*)(HANDLE, PVOID);
     using WlanEnumInterfaces_t = DWORD(WINAPI*)(HANDLE, PVOID, PWLAN_INTERFACE_INFO_LIST*);
@@ -6839,6 +7612,8 @@ struct WlanApiFuncs {
     using WlanScan_t = DWORD(WINAPI*)(HANDLE, const GUID*, const PDOT11_SSID, const PWLAN_RAW_DATA, PVOID);
     using WlanConnect_t = DWORD(WINAPI*)(HANDLE, const GUID*, const PWLAN_CONNECTION_PARAMETERS, PVOID);
     using WlanDisconnect_t = DWORD(WINAPI*)(HANDLE, const GUID*, PVOID);
+    using WlanSetProfile_t = DWORD(WINAPI*)(HANDLE, const GUID*, DWORD, LPCWSTR, LPCWSTR, BOOL, PVOID, DWORD*);
+    using WlanDeleteProfile_t = DWORD(WINAPI*)(HANDLE, const GUID*, LPCWSTR, PVOID);
     using WlanFreeMemory_t = VOID(WINAPI*)(PVOID);
 
     WlanOpenHandle_t OpenHandle = nullptr;
@@ -6848,10 +7623,12 @@ struct WlanApiFuncs {
     WlanScan_t Scan = nullptr;
     WlanConnect_t Connect = nullptr;
     WlanDisconnect_t Disconnect = nullptr;
+    WlanSetProfile_t SetProfile = nullptr;
+    WlanDeleteProfile_t DeleteProfile = nullptr;
     WlanFreeMemory_t FreeMemory = nullptr;
 
     bool EnsureLoaded() {
-        if (OpenHandle) return true;
+        if (loaded) return true;
         if (!hMod) {
             hMod = LoadLibraryExW(L"wlanapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         }
@@ -6863,11 +7640,19 @@ struct WlanApiFuncs {
         Scan = reinterpret_cast<WlanScan_t>(GetProcAddress(hMod, "WlanScan"));
         Connect = reinterpret_cast<WlanConnect_t>(GetProcAddress(hMod, "WlanConnect"));
         Disconnect = reinterpret_cast<WlanDisconnect_t>(GetProcAddress(hMod, "WlanDisconnect"));
+        SetProfile = reinterpret_cast<WlanSetProfile_t>(GetProcAddress(hMod, "WlanSetProfile"));
+        DeleteProfile = reinterpret_cast<WlanDeleteProfile_t>(GetProcAddress(hMod, "WlanDeleteProfile"));
         FreeMemory = reinterpret_cast<WlanFreeMemory_t>(GetProcAddress(hMod, "WlanFreeMemory"));
-        return OpenHandle && CloseHandle && EnumInterfaces && GetAvailableNetworkList && FreeMemory;
+        loaded = (OpenHandle && CloseHandle && EnumInterfaces && GetAvailableNetworkList && FreeMemory);
+        if (!loaded) {
+            Unload();
+            return false;
+        }
+        return true;
     }
 
     void Unload() {
+        loaded = false;
         if (hMod) {
             FreeLibrary(hMod);
             hMod = nullptr;
@@ -6879,6 +7664,8 @@ struct WlanApiFuncs {
         Scan = nullptr;
         Connect = nullptr;
         Disconnect = nullptr;
+        SetProfile = nullptr;
+        DeleteProfile = nullptr;
         FreeMemory = nullptr;
     }
 };
@@ -6888,10 +7675,27 @@ WlanApiFuncs g_wlanApi;
 std::wstring SsidBytesToWstring(const DOT11_SSID& s) {
     if (s.uSSIDLength == 0) return L"";
     int len = static_cast<int>(std::min<ULONG>(s.uSSIDLength, DOT11_SSID_MAX_LENGTH));
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(s.ucSSID), len, nullptr, 0);
+    const char* raw = reinterpret_cast<const char*>(s.ucSSID);
+    UINT cp = CP_UTF8;
+    DWORD flags = MB_ERR_INVALID_CHARS;
+    int wlen = MultiByteToWideChar(cp, flags, raw, len, nullptr, 0);
+    if (wlen <= 0) {
+        cp = CP_ACP;
+        flags = 0;
+        wlen = MultiByteToWideChar(cp, flags, raw, len, nullptr, 0);
+    }
     if (wlen <= 0) return L"";
-    std::wstring out(static_cast<size_t>(wlen), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, reinterpret_cast<const char*>(s.ucSSID), len, out.data(), wlen);
+    std::wstring tmp(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(cp, flags, raw, len, tmp.data(), wlen);
+
+    std::wstring out;
+    out.reserve(tmp.size());
+    for (wchar_t ch : tmp) {
+        if (ch < 0x20 || ch == 0x7F) continue;
+        if ((ch >= 0x202A && ch <= 0x202E) || (ch >= 0x2066 && ch <= 0x2069) ||
+            ch == 0x200E || ch == 0x200F) continue;
+        out.push_back(ch);
+    }
     return out;
 }
 
@@ -6903,9 +7707,18 @@ void QueryWifiNetworks(bool& outHasAdapter, std::vector<WifiNetworkItem>& outNet
     DWORD negVer = 0;
     HANDLE hClient = nullptr;
     if (g_wlanApi.OpenHandle(2, nullptr, &negVer, &hClient) != ERROR_SUCCESS || !hClient) return;
+    struct WlanHandleGuard {
+        HANDLE h;
+        ~WlanHandleGuard() { if (h && g_wlanApi.CloseHandle) g_wlanApi.CloseHandle(h, nullptr); }
+    } hGuard{ hClient };
 
     PWLAN_INTERFACE_INFO_LIST pIfList = nullptr;
     if (g_wlanApi.EnumInterfaces(hClient, nullptr, &pIfList) == ERROR_SUCCESS && pIfList) {
+        struct WlanMemGuard {
+            PVOID p;
+            ~WlanMemGuard() { if (p && g_wlanApi.FreeMemory) g_wlanApi.FreeMemory(p); }
+        } ifGuard{ pIfList };
+
         outHasAdapter = (pIfList->dwNumberOfItems > 0);
         std::unordered_map<std::wstring, WifiNetworkItem> dedup;
         for (DWORD i = 0; i < pIfList->dwNumberOfItems; ++i) {
@@ -6915,23 +7728,37 @@ void QueryWifiNetworks(bool& outHasAdapter, std::vector<WifiNetworkItem>& outNet
             }
             PWLAN_AVAILABLE_NETWORK_LIST pNetList = nullptr;
             if (g_wlanApi.GetAvailableNetworkList(hClient, &guid, 0, nullptr, &pNetList) == ERROR_SUCCESS && pNetList) {
+                WlanMemGuard netGuard{ pNetList };
+                WCHAR guidStr[40]{};
+                _snwprintf_s(guidStr, _TRUNCATE, L"%08lX%04X%04X", guid.Data1, guid.Data2, guid.Data3);
                 for (DWORD j = 0; j < pNetList->dwNumberOfItems; ++j) {
                     const WLAN_AVAILABLE_NETWORK& n = pNetList->Network[j];
+                    if (!n.bNetworkConnectable) continue;
                     std::wstring ssid = SsidBytesToWstring(n.dot11Ssid);
                     if (ssid.empty()) continue;
 
                     WifiNetworkItem item{};
                     item.ssid = ssid;
                     item.profileName = n.strProfileName;
+                    item.rawSsid = n.dot11Ssid;
+                    item.defaultAuthAlgo = n.dot11DefaultAuthAlgorithm;
+                    item.defaultCipherAlgo = n.dot11DefaultCipherAlgorithm;
+                    item.bssType = n.dot11BssType;
                     item.signalQuality = n.wlanSignalQuality;
                     item.isConnected = (n.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED) != 0;
                     item.hasProfile = (n.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) != 0 || !item.profileName.empty();
                     item.isSecured = (n.bSecurityEnabled != FALSE);
+                    item.isEnterprise = (n.dot11DefaultAuthAlgorithm == DOT11_AUTH_ALGO_WPA ||
+                                         n.dot11DefaultAuthAlgorithm == DOT11_AUTH_ALGO_RSNA ||
+                                         n.dot11DefaultAuthAlgorithm == DOT11_AUTH_ALGO_WPA3 ||
+                                         static_cast<int>(n.dot11DefaultAuthAlgorithm) == 11 /* DOT11_AUTH_ALGO_WPA3_ENT */);
                     item.ifaceGuid = guid;
 
-                    auto it = dedup.find(ssid);
+                    // Deduplicate by (interface, security, ssid) so an open evil-twin AP never merges with a saved WPA2 profile
+                    std::wstring dedupKey = std::wstring(guidStr) + (item.isSecured ? L"|S|" : L"|O|") + ssid;
+                    auto it = dedup.find(dedupKey);
                     if (it == dedup.end()) {
-                        dedup.emplace(ssid, std::move(item));
+                        dedup.emplace(std::move(dedupKey), std::move(item));
                     } else {
                         auto& cur = it->second;
                         if (item.isConnected && !cur.isConnected) {
@@ -6947,10 +7774,8 @@ void QueryWifiNetworks(bool& outHasAdapter, std::vector<WifiNetworkItem>& outNet
                         }
                     }
                 }
-                g_wlanApi.FreeMemory(pNetList);
             }
         }
-        g_wlanApi.FreeMemory(pIfList);
 
         outNetworks.reserve(dedup.size());
         for (auto& kv : dedup) {
@@ -6964,7 +7789,140 @@ void QueryWifiNetworks(bool& outHasAdapter, std::vector<WifiNetworkItem>& outNet
                       return a.ssid < b.ssid;
                   });
     }
+}
+
+static std::wstring EscapeWlanXmlText(const std::wstring& s) {
+    std::wstring out;
+    out.reserve(s.size() + 8);
+    for (wchar_t ch : s) {
+        if (ch == L'&') out += L"&amp;";
+        else if (ch == L'<') out += L"&lt;";
+        else if (ch == L'>') out += L"&gt;";
+        else if (ch == L'\"') out += L"&quot;";
+        else if (ch == L'\'') out += L"&apos;";
+        else if (ch >= 0x20 && ch != 0x7F) out.push_back(ch);
+    }
+    return out;
+}
+
+static std::wstring SsidBytesToHexWstring(const DOT11_SSID& s) {
+    static constexpr wchar_t kHex[] = L"0123456789ABCDEF";
+    ULONG len = std::min<ULONG>(s.uSSIDLength, DOT11_SSID_MAX_LENGTH);
+    std::wstring out;
+    out.reserve(len * 2);
+    for (ULONG i = 0; i < len; ++i) {
+        BYTE b = s.ucSSID[i];
+        out.push_back(kHex[(b >> 4) & 0x0F]);
+        out.push_back(kHex[b & 0x0F]);
+    }
+    return out;
+}
+
+bool DeleteWifiProfile(const GUID& ifaceGuid, const std::wstring& profileName) {
+    if (profileName.empty() || !g_wlanApi.EnsureLoaded() || !g_wlanApi.DeleteProfile) return false;
+    DWORD negVer = 0;
+    HANDLE hClient = nullptr;
+    if (g_wlanApi.OpenHandle(2, nullptr, &negVer, &hClient) != ERROR_SUCCESS || !hClient) return false;
+    bool ok = (g_wlanApi.DeleteProfile(hClient, &ifaceGuid, profileName.c_str(), nullptr) == ERROR_SUCCESS);
     g_wlanApi.CloseHandle(hClient, nullptr);
+    return ok;
+}
+
+bool ConnectWifiWithProfileXml(const WifiNetworkItem& item, const std::wstring& password, bool autoConnect) {
+    if (!g_wlanApi.EnsureLoaded() || !g_wlanApi.SetProfile || !g_wlanApi.Connect) return false;
+    if (item.ssid.empty() || item.rawSsid.uSSIDLength == 0 || item.isEnterprise) return false;
+
+    DWORD negVer = 0;
+    HANDLE hClient = nullptr;
+    if (g_wlanApi.OpenHandle(2, nullptr, &negVer, &hClient) != ERROR_SUCCESS || !hClient) return false;
+    struct WlanHandleGuard {
+        HANDLE h;
+        ~WlanHandleGuard() { if (h && g_wlanApi.CloseHandle) g_wlanApi.CloseHandle(h, nullptr); }
+    } hGuard{ hClient };
+
+    std::wstring escapedSsid = EscapeWlanXmlText(item.ssid);
+    std::wstring hexSsid = SsidBytesToHexWstring(item.rawSsid);
+    std::wstring escapedPwd = EscapeWlanXmlText(password);
+    struct ZeroWstrGuard {
+        std::wstring& ref;
+        ~ZeroWstrGuard() {
+            if (!ref.empty()) SecureZeroMemory(ref.data(), ref.size() * sizeof(wchar_t));
+            ref.clear();
+        }
+    } pwdGuard{ escapedPwd };
+
+    auto trySetProfile = [&](PCWSTR authStr, PCWSTR encStr, PCWSTR keyTypeStr, bool includeKey, bool wpa3Transition) -> bool {
+        std::wstring xml;
+        xml.reserve(1024);
+        xml += L"<?xml version=\"1.0\"?>";
+        xml += L"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">";
+        xml += L"<name>" + escapedSsid + L"</name>";
+        xml += L"<SSIDConfig><SSID><hex>" + hexSsid + L"</hex><name>" + escapedSsid + L"</name></SSID></SSIDConfig>";
+        xml += L"<connectionType>ESS</connectionType>";
+        xml += autoConnect ? L"<connectionMode>auto</connectionMode>" : L"<connectionMode>manual</connectionMode>";
+        xml += L"<MSM><security><authEncryption>";
+        xml += L"<authentication>";
+        xml += authStr;
+        xml += L"</authentication><encryption>";
+        xml += encStr;
+        xml += L"</encryption><useOneX>false</useOneX>";
+        if (wpa3Transition) {
+            xml += L"<transitionMode xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v4\">true</transitionMode>";
+        }
+        xml += L"</authEncryption>";
+        if (includeKey) {
+            xml += L"<sharedKey><keyType>";
+            xml += keyTypeStr;
+            xml += L"</keyType><protected>false</protected><keyMaterial>";
+            xml += escapedPwd;
+            xml += L"</keyMaterial></sharedKey>";
+        }
+        xml += L"</security></MSM></WLANProfile>";
+
+        DWORD reason = 0;
+        DWORD res = g_wlanApi.SetProfile(hClient, &item.ifaceGuid, 0, xml.c_str(), nullptr, TRUE, nullptr, &reason);
+        if (res == ERROR_ACCESS_DENIED) {
+            res = g_wlanApi.SetProfile(hClient, &item.ifaceGuid, WLAN_PROFILE_USER, xml.c_str(), nullptr, TRUE, nullptr, &reason);
+        }
+        SecureZeroMemory(xml.data(), xml.size() * sizeof(wchar_t));
+        xml.clear();
+        return res == ERROR_SUCCESS;
+    };
+
+    bool profileOk = false;
+    if (!item.isSecured) {
+        if (static_cast<int>(item.defaultAuthAlgo) == 10 /* DOT11_AUTH_ALGO_OWE */) {
+            profileOk = trySetProfile(L"OWE", L"AES", L"", false, false) ||
+                        trySetProfile(L"open", L"none", L"", false, false);
+        } else {
+            profileOk = trySetProfile(L"open", L"none", L"", false, false);
+        }
+    } else if (static_cast<int>(item.defaultAuthAlgo) == 9 /* DOT11_AUTH_ALGO_WPA3_SAE */) {
+        profileOk = trySetProfile(L"WPA3SAE", L"AES", L"passPhrase", true, true) ||
+                    trySetProfile(L"WPA3SAE", L"AES", L"passPhrase", true, false) ||
+                    trySetProfile(L"WPA2PSK", L"AES", L"passPhrase", true, false);
+    } else if (item.defaultAuthAlgo == DOT11_AUTH_ALGO_WPA_PSK) {
+        PCWSTR enc = (item.defaultCipherAlgo == DOT11_CIPHER_ALGO_CCMP) ? L"AES" : L"TKIP";
+        profileOk = trySetProfile(L"WPAPSK", enc, L"passPhrase", true, false);
+    } else if (item.defaultCipherAlgo == DOT11_CIPHER_ALGO_WEP ||
+               item.defaultCipherAlgo == DOT11_CIPHER_ALGO_WEP40 ||
+               item.defaultCipherAlgo == DOT11_CIPHER_ALGO_WEP104) {
+        PCWSTR auth = (item.defaultAuthAlgo == DOT11_AUTH_ALGO_80211_SHARED_KEY) ? L"shared" : L"open";
+        profileOk = trySetProfile(auth, L"WEP", L"networkKey", true, false);
+    } else {
+        PCWSTR enc = (item.defaultCipherAlgo == DOT11_CIPHER_ALGO_TKIP) ? L"TKIP" : L"AES";
+        profileOk = trySetProfile(L"WPA2PSK", enc, L"passPhrase", true, false);
+    }
+    if (!profileOk) return false;
+
+    WLAN_CONNECTION_PARAMETERS params{};
+    params.wlanConnectionMode = wlan_connection_mode_profile;
+    params.strProfile = item.ssid.c_str();
+    params.pDot11Ssid = nullptr;
+    params.pDesiredBssidList = nullptr;
+    params.dot11BssType = item.bssType;
+    params.dwFlags = 0;
+    return g_wlanApi.Connect(hClient, &item.ifaceGuid, &params, nullptr) == ERROR_SUCCESS;
 }
 
 bool ConnectOrDisconnectWifiItem(const WifiNetworkItem& item) {
@@ -7057,6 +8015,9 @@ struct LayeredPopupSurface {
             if (hBmp) { DeleteObject(hBmp); hBmp = nullptr; }
             DeleteDC(hdcMem);
             hdcMem = nullptr;
+        } else if (hBmp) {
+            DeleteObject(hBmp);
+            hBmp = nullptr;
         }
         pxW = pxH = 0;
         dpi = 0.0f;
@@ -7173,11 +8134,237 @@ struct SecondaryTrayInstance {
     bool lastMuted = false;
     bool lastHasWifi = false;
     bool lastHasEthernet = false;
+    bool lastHasNetwork = false;
     bool lastWifiPopupOpen = false;
     bool lastAudioPopupOpen = false;
     ULONGLONG lastTrayZTick = 0;
     ULONGLONG lastStatsZTick = 0;
+    ULONGLONG volumeOsdExpiryTick = 0;
+    int baseDefaultX = 0;
+    int minAllowedX = 0;
+    int maxAllowedX = 0;
+    int userOffsetX = 0;
 };
+
+LRESULT CALLBACK StatsWidgetWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    switch (uMsg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATE;
+
+        case WM_DISPLAYCHANGE:
+        case WM_DPICHANGED:
+            g_displayTopologyChanged.store(true);
+            SignalSysMonitorWake();
+            return 0;
+
+        case WM_LBUTTONDOWN: {
+            SetCapture(hWnd);
+            g_isDraggingWidget = true;
+            g_draggedHwnd = hWnd;
+            GetCursorPos(&g_dragStartCursor);
+            if (hWnd == g_statsWidgetHwnd.load()) {
+                int baseX = g_cachedBaseDefaultX.load();
+                int minX = g_cachedMinAllowedX.load();
+                int maxX = g_cachedMaxAllowedX.load();
+                int curOff = g_userOffsetX.load();
+                if (maxX >= minX && baseX > 0) curOff = std::clamp(curOff, minX - baseX, maxX - baseX);
+                g_dragStartOffsetX = curOff;
+            } else {
+                auto* inst = reinterpret_cast<SecondaryTrayInstance*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+                int curOff = inst ? inst->userOffsetX : g_secUserOffsetX.load();
+                if (inst && inst->maxAllowedX >= inst->minAllowedX) {
+                    curOff = std::clamp(curOff, inst->minAllowedX - inst->baseDefaultX, inst->maxAllowedX - inst->baseDefaultX);
+                }
+                g_dragStartOffsetX = curOff;
+            }
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            if (g_isDraggingWidget && (wParam & MK_LBUTTON)) {
+                POINT pt{};
+                GetCursorPos(&pt);
+                int deltaX = pt.x - g_dragStartCursor.x;
+                if (g_draggedHwnd == g_statsWidgetHwnd.load()) {
+                    int baseX = g_cachedBaseDefaultX.load();
+                    int minX = g_cachedMinAllowedX.load();
+                    int maxX = g_cachedMaxAllowedX.load();
+                    int newOffset = g_dragStartOffsetX + deltaX;
+                    if (maxX >= minX && baseX > 0) {
+                        newOffset = std::clamp(newOffset, minX - baseX, maxX - baseX);
+                    } else {
+                        newOffset = std::clamp(newOffset, -8000, 8000);
+                    }
+                    if (newOffset != g_userOffsetX.exchange(newOffset)) {
+                        if (maxX >= minX && baseX > 0) {
+                            RECT rcWidget{};
+                            GetWindowRect(hWnd, &rcWidget);
+                            SetWindowPos(hWnd, nullptr, baseX + newOffset, rcWidget.top, 0, 0,
+                                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        }
+                        SignalSysMonitorWake();
+                    }
+                } else {
+                    auto* inst = reinterpret_cast<SecondaryTrayInstance*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+                    if (inst) {
+                        int baseX = inst->baseDefaultX;
+                        int minX = inst->minAllowedX;
+                        int maxX = inst->maxAllowedX;
+                        int newOffset = g_dragStartOffsetX + deltaX;
+                        if (maxX >= minX) {
+                            newOffset = std::clamp(newOffset, minX - baseX, maxX - baseX);
+                        } else {
+                            newOffset = std::clamp(newOffset, -8000, 8000);
+                        }
+                        if (newOffset != inst->userOffsetX) {
+                            inst->userOffsetX = newOffset;
+                            g_secUserOffsetX.store(newOffset);
+                            RECT rcWidget{};
+                            GetWindowRect(hWnd, &rcWidget);
+                            SetWindowPos(hWnd, nullptr, baseX + newOffset, rcWidget.top, 0, 0,
+                                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                            SignalSysMonitorWake();
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP: {
+            if (g_isDraggingWidget) {
+                g_isDraggingWidget = false;
+                HWND dragged = g_draggedHwnd.exchange(nullptr);
+                ReleaseCapture();
+                if (dragged == g_statsWidgetHwnd.load()) {
+                    SavePersistedOffsetX(g_userOffsetX.load());
+                } else if (dragged) {
+                    auto* inst = reinterpret_cast<SecondaryTrayInstance*>(GetWindowLongPtrW(dragged, GWLP_USERDATA));
+                    SavePersistedSecOffsetX(inst ? inst->userOffsetX : g_secUserOffsetX.load());
+                }
+            }
+            return 0;
+        }
+
+        case WM_CAPTURECHANGED: {
+            if (g_isDraggingWidget) {
+                g_isDraggingWidget = false;
+                HWND dragged = g_draggedHwnd.exchange(nullptr);
+                if (dragged == g_statsWidgetHwnd.load()) {
+                    SavePersistedOffsetX(g_userOffsetX.load());
+                } else if (dragged) {
+                    auto* inst = reinterpret_cast<SecondaryTrayInstance*>(GetWindowLongPtrW(dragged, GWLP_USERDATA));
+                    SavePersistedSecOffsetX(inst ? inst->userOffsetX : g_secUserOffsetX.load());
+                }
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONDBLCLK: {
+            LaunchSystem32Exe(L"taskmgr.exe");
+            return 0;
+        }
+
+        case WM_RBUTTONUP: {
+            ModSettings s = GetSettings();
+            bool vi = UseVietnameseLabels(s);
+            int enabledCount = (s.showCpuStats ? 1 : 0) + (s.showGpuStats ? 1 : 0) +
+                               (s.showRamStats ? 1 : 0) + (s.showNetStats ? 1 : 0) +
+                               (s.showPingStats ? 1 : 0);
+            auto itemFlags = [&](bool checked) -> UINT {
+                UINT f = MF_STRING | (checked ? MF_CHECKED : MF_UNCHECKED);
+                if (checked && enabledCount <= 1) f |= MF_GRAYED;
+                return f;
+            };
+            HMENU hMenu = CreatePopupMenu();
+            if (hMenu) {
+                AppendMenuW(hMenu, itemFlags(s.showCpuStats), 101,
+                            vi ? L"Hiển thị % CPU" : L"Show CPU %");
+                AppendMenuW(hMenu, itemFlags(s.showGpuStats), 102,
+                            vi ? L"Hiển thị % GPU" : L"Show GPU %");
+                AppendMenuW(hMenu, itemFlags(s.showRamStats), 103,
+                            vi ? L"Hiển thị RAM" : L"Show RAM");
+                AppendMenuW(hMenu, itemFlags(s.showNetStats), 104,
+                            vi ? L"Hiển thị tốc độ Mạng (↓/↑)" : L"Show Network Speed (↓/↑)");
+                WCHAR pingMenuText[80]{};
+                WCHAR ipStr[40]{};
+                FormatPingTargetLabel(g_activePingTargetIp.load(), ipStr, ARRAYSIZE(ipStr));
+                _snwprintf_s(pingMenuText, _TRUNCATE, vi ? L"Hiển thị Ping mạng (%s)" : L"Show Network Ping (%s)", ipStr);
+                AppendMenuW(hMenu, itemFlags(s.showPingStats), 108, pingMenuText);
+                AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(hMenu, MF_STRING, 105,
+                            vi ? L"↺ Đặt lại vị trí mặc định" : L"↺ Reset Default Position");
+                AppendMenuW(hMenu, MF_STRING, 106,
+                            vi ? L"🖥 Mở Task Manager (Nhấp đúp)" : L"🖥 Open Task Manager (Double-click)");
+                AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+                bool isPrimaryWidget = (hWnd == g_statsWidgetHwnd.load());
+                AppendMenuW(hMenu, MF_STRING, 107,
+                            isPrimaryWidget
+                                ? (vi ? L"✕ Ẩn khung thông số màn hình chính" : L"✕ Hide Primary System Monitor")
+                                : (vi ? L"✕ Ẩn khung thông số màn hình phụ" : L"✕ Hide Secondary System Monitor"));
+
+                POINT pt{};
+                GetCursorPos(&pt);
+                g_isContextMenuOpen = true;
+                SetForegroundWindow(hWnd);
+                UINT cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                                          pt.x, pt.y, 0, hWnd, nullptr);
+                PostMessageW(hWnd, WM_NULL, 0, 0);
+                DestroyMenu(hMenu);
+                g_isContextMenuOpen = false;
+                if (g_shuttingDown) return 0;
+
+                if (cmd >= 101 && cmd <= 108) {
+                    if (cmd == 105) {
+                        if (isPrimaryWidget) {
+                            g_userOffsetX = 0;
+                            SavePersistedOffsetX(0);
+                        } else {
+                            auto* inst = reinterpret_cast<SecondaryTrayInstance*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA));
+                            if (inst) inst->userOffsetX = 0;
+                            g_secUserOffsetX = 0;
+                            SavePersistedSecOffsetX(0);
+                        }
+                    } else if (cmd == 106) {
+                        LaunchSystem32Exe(L"taskmgr.exe");
+                    } else {
+                        std::lock_guard<std::mutex> lock(g_settingsMutex);
+                        int curEnabled = (g_settings.showCpuStats ? 1 : 0) + (g_settings.showGpuStats ? 1 : 0) +
+                                         (g_settings.showRamStats ? 1 : 0) + (g_settings.showNetStats ? 1 : 0) +
+                                         (g_settings.showPingStats ? 1 : 0);
+                        if (cmd == 101 && (!g_settings.showCpuStats || curEnabled > 1)) {
+                            g_settings.showCpuStats = !g_settings.showCpuStats;
+                            PersistToggleToStandaloneRegistry(L"showCpuStats", g_settings.showCpuStats);
+                        } else if (cmd == 102 && (!g_settings.showGpuStats || curEnabled > 1)) {
+                            g_settings.showGpuStats = !g_settings.showGpuStats;
+                            PersistToggleToStandaloneRegistry(L"showGpuStats", g_settings.showGpuStats);
+                        } else if (cmd == 103 && (!g_settings.showRamStats || curEnabled > 1)) {
+                            g_settings.showRamStats = !g_settings.showRamStats;
+                            PersistToggleToStandaloneRegistry(L"showRamStats", g_settings.showRamStats);
+                        } else if (cmd == 104 && (!g_settings.showNetStats || curEnabled > 1)) {
+                            g_settings.showNetStats = !g_settings.showNetStats;
+                            PersistToggleToStandaloneRegistry(L"showNetStats", g_settings.showNetStats);
+                        } else if (cmd == 108 && (!g_settings.showPingStats || curEnabled > 1)) {
+                            g_settings.showPingStats = !g_settings.showPingStats;
+                            PersistToggleToStandaloneRegistry(L"showPingStats", g_settings.showPingStats);
+                        } else if (cmd == 107) {
+                            if (isPrimaryWidget) {
+                                g_settings.enableTaskbarSystemStats = false;
+                                PersistToggleToStandaloneRegistry(L"enableTaskbarSystemStats", false);
+                            } else {
+                                g_settings.enableSecondaryMonitorStats = false;
+                                PersistToggleToStandaloneRegistry(L"enableSecondaryMonitorStats", false);
+                            }
+                        }
+                    }
+                    SignalSysMonitorWake();
+                }
+            }
+            return 0;
+        }
+    }
+    return DefWindowProcW(hWnd, uMsg, wParam, lParam);
+}
 
 ////////////////////////////////////////////////////////////////////////////////
 // Independent Fluent UI Popups for Secondary Monitor (Wi-Fi & Audio)
@@ -7226,6 +8413,7 @@ struct AudioPopupState {
     bool draggingSlider = false;
     int hoverId = 0; // 1=settings, 2=mute, 3=slider, 4=mixer, 5=soundSettings, 100+i=device row
     int scrollOffset = 0;
+    int wheelAccum = 0;
     bool fxSoundManaging = false;
     std::wstring fxExePath;
     std::wstring fxPendingTargetId;
@@ -7260,8 +8448,19 @@ struct WifiPopupState {
     TaskbarPopupPalette palette{};
     bool hasAdapter = false;
     bool hasEthernet = false;
-    int hoverId = 0; // 1=refresh, 2=settings, 3=netSettings, 4=wifiSettings, 100+i=wifi row
+    int hoverId = 0; // 1=refresh, 2=settings, 3=netSettings, 4=wifiSettings, 10=pwdInput, 11=pwdEye, 12=pwdConnect, 13=pwdCancel, 14=autoConnCheck, 15=forgetBtn, 100+i=wifi row, 1000+i=wifi action button
+    int selectedIdx = -1;
+    bool connectAutoChecked = true;
     int scrollOffset = 0;
+    int wheelAccum = 0;
+    bool passwordPromptOpen = false;
+    WifiNetworkItem passwordTargetNet{};
+    std::wstring passwordInput;
+    bool showPasswordPlain = false;
+    bool caretVisible = true;
+    bool pendingPwdVerify = false;
+    int pendingPwdVerifyAttempts = 0;
+    WifiNetworkItem pendingPwdTargetNet{};
     std::wstring statusNotice;
     ULONGLONG statusNoticeExpireTick = 0;
     std::vector<WifiNetworkItem> networks;
@@ -7270,12 +8469,29 @@ struct WifiPopupState {
     float dipH = 260.0f;
     D2D1_RECT_F rcRefreshBtn{};
     D2D1_RECT_F rcSettingsBtn{};
+    D2D1_RECT_F rcPwdInput{};
+    D2D1_RECT_F rcPwdEyeBtn{};
+    D2D1_RECT_F rcPwdConnectBtn{};
+    D2D1_RECT_F rcPwdCancelBtn{};
+    D2D1_RECT_F rcAutoConnCheck{};
+    D2D1_RECT_F rcForgetBtn{};
     D2D1_RECT_F rcFooterLeft{};
     D2D1_RECT_F rcFooterRight{};
     float listTopDip = 52.0f;
     float rowHDip = 46.0f;
     int maxVisibleRows = 6;
 };
+
+void ClearWifiPasswordPrompt(WifiPopupState& st) {
+    if (!st.passwordInput.empty()) {
+        SecureZeroMemory(st.passwordInput.data(), st.passwordInput.size() * sizeof(wchar_t));
+        st.passwordInput.clear();
+    }
+    st.passwordPromptOpen = false;
+    st.showPasswordPlain = false;
+    st.caretVisible = true;
+    st.passwordTargetNet = {};
+}
 
 AudioPopupState g_audioPopupState;
 WifiPopupState g_wifiPopupState;
@@ -7364,6 +8580,10 @@ TaskbarPopupPalette ResolveTaskbarPopupPalette(HWND anchorWidget, HWND anchorTas
                 { std::clamp(xProbe3, static_cast<int>(rcTb.left + 2), static_cast<int>(rcTb.right - 2)), yBot }
             };
             for (const auto& pt : pts) {
+                HWND hAtPt = WindowFromPoint(pt);
+                if (hAtPt && hAtPt != anchorTaskbar && !IsChild(anchorTaskbar, hAtPt)) {
+                    continue;
+                }
                 COLORREF c = GetPixel(hdcScreen, pt.x, pt.y);
                 if (c != CLR_INVALID) {
                     rs.push_back(GetRValue(c));
@@ -7496,11 +8716,18 @@ LayeredPopupSurface g_audioPopupSurface;
 LayeredPopupSurface g_wifiPopupSurface;
 
 void RenderAudioPopup(bool presentNow = true) {
-    if (!g_secAudioPopupHwnd || !IsWindow(g_secAudioPopupHwnd) || !g_secPopupD2dFactory) return;
+    if (!g_secAudioPopupHwnd || !IsWindow(g_secAudioPopupHwnd) || !g_secPopupD2dFactory ||
+        !g_secPopupFmtTitle || !g_secPopupFmtBody || !g_secPopupFmtSmall ||
+        !g_secPopupFmtIcon || !g_secPopupFmtCenter || !g_secPopupFmtRight) return;
 
     auto& st = g_audioPopupState;
     ModSettings s = GetSettings();
     bool vi = UseVietnameseLabels(s);
+
+    float scale = std::max(0.5f, st.dpi / 96.0f);
+    float monHDip = static_cast<float>(std::max<LONG>(480, st.lockedMonitorRect.bottom - st.lockedMonitorRect.top)) / scale;
+    st.deviceRowHDip = 36.0f;
+    st.maxVisibleDevices = std::clamp(static_cast<int>((monHDip - 250.0f) / st.deviceRowHDip), 2, 7);
 
     int visibleCount = static_cast<int>(std::min<size_t>(st.devices.size(), static_cast<size_t>(st.maxVisibleDevices)));
     int maxScroll = std::max(0, static_cast<int>(st.devices.size()) - st.maxVisibleDevices);
@@ -7511,7 +8738,6 @@ void RenderAudioPopup(bool presentNow = true) {
     float volCardH = 56.0f;
     float secLabelTop = volCardTop + volCardH + 10.0f;
     st.devicesTopDip = secLabelTop + 22.0f;
-    st.deviceRowHDip = 36.0f;
     float devicesH = visibleCount > 0 ? (visibleCount * st.deviceRowHDip + 4.0f) : 34.0f;
     float footerTop = st.devicesTopDip + devicesH + 8.0f;
     float footerH = 40.0f;
@@ -7524,7 +8750,6 @@ void RenderAudioPopup(bool presentNow = true) {
     st.rcFooterLeft = D2D1::RectF(10.0f, footerTop + 5.0f, st.dipW * 0.54f, footerTop + footerH - 6.0f);
     st.rcFooterRight = D2D1::RectF(st.dipW * 0.56f, footerTop + 5.0f, st.dipW - 10.0f, footerTop + footerH - 6.0f);
 
-    float scale = st.dpi / 96.0f;
     int pxW = std::max(100, static_cast<int>(std::ceil(st.dipW * scale)));
     int pxH = std::max(100, static_cast<int>(std::ceil(st.dipH * scale)));
 
@@ -7535,14 +8760,14 @@ void RenderAudioPopup(bool presentNow = true) {
 
     if (!g_audioPopupSurface.Ensure(g_secPopupD2dFactory, pxW, pxH, st.dpi)) return;
     ID2D1DCRenderTarget* dcTarget = g_audioPopupSurface.dcTarget;
+    ID2D1SolidColorBrush* brush = g_audioPopupSurface.cachedBrush;
+    if (!dcTarget || !brush) return;
     {
         RECT rcBind{0, 0, pxW, pxH};
         if (SUCCEEDED(dcTarget->BindDC(g_audioPopupSurface.hdcMem, &rcBind))) {
             dcTarget->BeginDraw();
             dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-
-            ID2D1SolidColorBrush* brush = nullptr;
-            if (SUCCEEDED(dcTarget->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush)) && brush) {
+            {
                 const auto& pal = st.palette;
                 bool lt = pal.isLight;
                 D2D1_COLOR_F bgCol = pal.bg;
@@ -7719,6 +8944,20 @@ void RenderAudioPopup(bool presentNow = true) {
                             }
                         }
                     }
+                    // Slim Fluent scrollbar indicator when list overflows
+                    if (maxScroll > 0 && visibleCount > 0) {
+                        float trackTop = st.devicesTopDip + 4.0f;
+                        float trackH = visibleCount * st.deviceRowHDip - 8.0f;
+                        float total = static_cast<float>(st.devices.size());
+                        float thumbH = std::max(18.0f, trackH * (static_cast<float>(visibleCount) / total));
+                        float thumbY = trackTop + (trackH - thumbH) * (static_cast<float>(st.scrollOffset) / static_cast<float>(maxScroll));
+                        D2D1_COLOR_F sbCol = subCol;
+                        sbCol.a *= 0.42f;
+                        brush->SetColor(sbCol);
+                        dcTarget->FillRoundedRectangle(
+                            D2D1::RoundedRect(D2D1::RectF(st.dipW - 6.0f, thumbY, st.dipW - 3.0f, thumbY + thumbH), 1.5f, 1.5f),
+                            brush);
+                    }
                 }
 
                 // Footer divider
@@ -7742,10 +8981,12 @@ void RenderAudioPopup(bool presentNow = true) {
                 const wchar_t* sndLbl = vi ? L"Cài đặt âm thanh" : L"Sound Settings";
                 brush->SetColor(accentCol);
                 dcTarget->DrawText(sndLbl, static_cast<UINT32>(wcslen(sndLbl)), g_secPopupFmtCenter, st.rcFooterRight, brush);
-
-                brush->Release();
             }
-            dcTarget->EndDraw();
+            HRESULT hrEnd = dcTarget->EndDraw();
+            if (hrEnd == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+                g_audioPopupSurface.Release();
+                return;
+            }
 
             if (presentNow && !g_audioPopupSurface.animActive) {
                 g_audioPopupSurface.Present(g_secAudioPopupHwnd, posX, posY, 255);
@@ -7755,15 +8996,30 @@ void RenderAudioPopup(bool presentNow = true) {
 }
 
 void RenderWifiPopup(bool presentNow = true) {
-    if (!g_secWifiPopupHwnd || !IsWindow(g_secWifiPopupHwnd) || !g_secPopupD2dFactory) return;
+    if (!g_secWifiPopupHwnd || !IsWindow(g_secWifiPopupHwnd) || !g_secPopupD2dFactory ||
+        !g_secPopupFmtTitle || !g_secPopupFmtBody || !g_secPopupFmtSmall ||
+        !g_secPopupFmtIcon || !g_secPopupFmtCenter || !g_secPopupFmtRight) return;
 
     auto& st = g_wifiPopupState;
     ModSettings s = GetSettings();
     bool vi = UseVietnameseLabels(s);
 
+    float scale = std::max(0.5f, st.dpi / 96.0f);
+    float monHDip = static_cast<float>(std::max<LONG>(480, st.lockedMonitorRect.bottom - st.lockedMonitorRect.top)) / scale;
+    st.rowHDip = 46.0f;
+    constexpr float kSelRowExtraH = 28.0f;
+    float pwdCardH = st.passwordPromptOpen ? 104.0f : 0.0f;
+    st.maxVisibleRows = std::clamp(static_cast<int>((monHDip - 248.0f - (st.passwordPromptOpen ? (pwdCardH + 8.0f) : 0.0f)) / st.rowHDip), 2, 7);
+
     int visibleCount = static_cast<int>(std::min<size_t>(st.networks.size(), static_cast<size_t>(st.maxVisibleRows)));
     int maxScroll = std::max(0, static_cast<int>(st.networks.size()) - st.maxVisibleRows);
     st.scrollOffset = std::clamp(st.scrollOffset, 0, maxScroll);
+
+    bool selRowExpanded = (st.selectedIdx >= st.scrollOffset &&
+                           st.selectedIdx < st.scrollOffset + visibleCount &&
+                           st.selectedIdx < static_cast<int>(st.networks.size()) &&
+                           (!st.networks[st.selectedIdx].isConnected || st.networks[st.selectedIdx].hasProfile));
+    float selectedExtraH = selRowExpanded ? kSelRowExtraH : 0.0f;
 
     st.dipW = 330.0f;
     float headerH = 42.0f;
@@ -7772,19 +9028,31 @@ void RenderWifiPopup(bool presentNow = true) {
     bool showNotice = !st.statusNotice.empty() && GetTickCount64() < st.statusNoticeExpireTick;
     float ethBannerH = st.hasEthernet ? 34.0f : 0.0f;
     float noticeH = showNotice ? 26.0f : 0.0f;
-    st.listTopDip = curY + ethBannerH + (st.hasEthernet ? 6.0f : 0.0f) + noticeH;
-    st.rowHDip = 46.0f;
-    float listH = visibleCount > 0 ? (visibleCount * st.rowHDip + 4.0f) : 44.0f;
+    float pwdCardTop = curY + ethBannerH + (st.hasEthernet ? 6.0f : 0.0f) + noticeH;
+    st.listTopDip = pwdCardTop + (st.passwordPromptOpen ? (pwdCardH + 8.0f) : 0.0f);
+    float listH = visibleCount > 0 ? (visibleCount * st.rowHDip + selectedExtraH + 4.0f) : 44.0f;
     float footerTop = st.listTopDip + listH + 6.0f;
     float footerH = 40.0f;
     st.dipH = footerTop + footerH;
 
     st.rcRefreshBtn = D2D1::RectF(st.dipW - 70.0f, 8.0f, st.dipW - 42.0f, 36.0f);
     st.rcSettingsBtn = D2D1::RectF(st.dipW - 38.0f, 8.0f, st.dipW - 10.0f, 36.0f);
+    st.rcAutoConnCheck = {};
+    st.rcForgetBtn = {};
+    if (st.passwordPromptOpen) {
+        st.rcPwdInput = D2D1::RectF(18.0f, pwdCardTop + 30.0f, st.dipW - 18.0f, pwdCardTop + 58.0f);
+        st.rcPwdEyeBtn = D2D1::RectF(st.rcPwdInput.right - 28.0f, st.rcPwdInput.top + 2.0f, st.rcPwdInput.right - 2.0f, st.rcPwdInput.bottom - 2.0f);
+        st.rcPwdConnectBtn = D2D1::RectF(st.dipW - 100.0f, pwdCardTop + 68.0f, st.dipW - 18.0f, pwdCardTop + 94.0f);
+        st.rcPwdCancelBtn = D2D1::RectF(st.dipW - 174.0f, pwdCardTop + 68.0f, st.dipW - 108.0f, pwdCardTop + 94.0f);
+    } else {
+        st.rcPwdInput = {};
+        st.rcPwdEyeBtn = {};
+        st.rcPwdConnectBtn = {};
+        st.rcPwdCancelBtn = {};
+    }
     st.rcFooterLeft = D2D1::RectF(10.0f, footerTop + 5.0f, st.dipW * 0.50f - 2.0f, footerTop + footerH - 6.0f);
     st.rcFooterRight = D2D1::RectF(st.dipW * 0.50f + 2.0f, footerTop + 5.0f, st.dipW - 10.0f, footerTop + footerH - 6.0f);
 
-    float scale = st.dpi / 96.0f;
     int pxW = std::max(100, static_cast<int>(std::ceil(st.dipW * scale)));
     int pxH = std::max(100, static_cast<int>(std::ceil(st.dipH * scale)));
 
@@ -7795,14 +9063,14 @@ void RenderWifiPopup(bool presentNow = true) {
 
     if (!g_wifiPopupSurface.Ensure(g_secPopupD2dFactory, pxW, pxH, st.dpi)) return;
     ID2D1DCRenderTarget* dcTarget = g_wifiPopupSurface.dcTarget;
+    ID2D1SolidColorBrush* brush = g_wifiPopupSurface.cachedBrush;
+    if (!dcTarget || !brush) return;
     {
         RECT rcBind{0, 0, pxW, pxH};
         if (SUCCEEDED(dcTarget->BindDC(g_wifiPopupSurface.hdcMem, &rcBind))) {
             dcTarget->BeginDraw();
             dcTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-
-            ID2D1SolidColorBrush* brush = nullptr;
-            if (SUCCEEDED(dcTarget->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &brush)) && brush) {
+            {
                 const auto& pal = st.palette;
                 bool lt = pal.isLight;
                 D2D1_COLOR_F bgCol = pal.bg;
@@ -7867,7 +9135,107 @@ void RenderWifiPopup(bool presentNow = true) {
                 if (showNotice) {
                     brush->SetColor(accentCol);
                     dcTarget->DrawText(st.statusNotice.c_str(), static_cast<UINT32>(st.statusNotice.size()), g_secPopupFmtSmall,
-                                       D2D1::RectF(14.0f, yCursor + 3.0f, st.dipW - 14.0f, yCursor + noticeH), brush);
+                                       D2D1::RectF(14.0f, yCursor + 3.0f, st.dipW - 14.0f, yCursor + noticeH), brush,
+                                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+
+                // Inline Password Prompt Card for unsecured/unsaved secured Wi-Fi
+                if (st.passwordPromptOpen) {
+                    D2D1_RECT_F cardR = D2D1::RectF(10.0f, pwdCardTop, st.dipW - 10.0f, pwdCardTop + pwdCardH);
+                    brush->SetColor(cardCol);
+                    dcTarget->FillRoundedRectangle(D2D1::RoundedRect(cardR, 8.0f, 8.0f), brush);
+                    D2D1_COLOR_F cardBorder = accentCol;
+                    cardBorder.a = 0.55f;
+                    brush->SetColor(cardBorder);
+                    dcTarget->DrawRoundedRectangle(D2D1::RoundedRect(cardR, 8.0f, 8.0f), brush, 1.0f);
+
+                    std::wstring pwdTitle = (vi ? L"Mật khẩu Wi-Fi: " : L"Password for ") + st.passwordTargetNet.ssid;
+                    brush->SetColor(textCol);
+                    dcTarget->DrawText(pwdTitle.c_str(), static_cast<UINT32>(pwdTitle.size()), g_secPopupFmtBody,
+                                       D2D1::RectF(18.0f, pwdCardTop + 7.0f, st.dipW - 18.0f, pwdCardTop + 26.0f),
+                                       brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+
+                    // Password input box
+                    D2D1_COLOR_F inputBg = lt ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.85f)
+                                              : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.30f);
+                    brush->SetColor(inputBg);
+                    dcTarget->FillRoundedRectangle(D2D1::RoundedRect(st.rcPwdInput, 5.0f, 5.0f), brush);
+                    brush->SetColor(borderCol);
+                    dcTarget->DrawRoundedRectangle(D2D1::RoundedRect(st.rcPwdInput, 5.0f, 5.0f), brush, 1.0f);
+                    // Fluent bottom focus accent bar
+                    brush->SetColor(accentCol);
+                    dcTarget->FillRoundedRectangle(
+                        D2D1::RoundedRect(D2D1::RectF(st.rcPwdInput.left + 2.0f, st.rcPwdInput.bottom - 2.0f,
+                                                      st.rcPwdInput.right - 2.0f, st.rcPwdInput.bottom),
+                                          1.0f, 1.0f),
+                        brush);
+
+                    D2D1_RECT_F txtR = D2D1::RectF(st.rcPwdInput.left + 8.0f, st.rcPwdInput.top + 2.0f,
+                                                   st.rcPwdEyeBtn.left - 3.0f, st.rcPwdInput.bottom - 3.0f);
+                    if (st.passwordInput.empty()) {
+                        const wchar_t* ph = vi ? L"Nhập khóa bảo mật mạng..." : L"Enter network security key...";
+                        brush->SetColor(subCol);
+                        dcTarget->DrawText(ph, static_cast<UINT32>(wcslen(ph)), g_secPopupFmtSmall, txtR,
+                                           brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        if (st.caretVisible) {
+                            brush->SetColor(textCol);
+                            float caretX = st.rcPwdInput.left + 7.0f;
+                            dcTarget->DrawLine(D2D1::Point2F(caretX, st.rcPwdInput.top + 6.0f),
+                                               D2D1::Point2F(caretX, st.rcPwdInput.bottom - 7.0f),
+                                               brush, 1.2f);
+                        }
+                    } else {
+                        std::wstring shown;
+                        if (st.showPasswordPlain) {
+                            shown = st.passwordInput;
+                        } else {
+                            shown.assign(st.passwordInput.size(), L'\u2022');
+                        }
+                        if (shown.size() > 26) {
+                            shown = shown.substr(shown.size() - 26);
+                        }
+                        if (st.caretVisible) shown.push_back(L'|');
+                        brush->SetColor(textCol);
+                        dcTarget->DrawText(shown.c_str(), static_cast<UINT32>(shown.size()), g_secPopupFmtBody, txtR,
+                                           brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                        SecureZeroMemory(shown.data(), shown.size() * sizeof(wchar_t));
+                    }
+
+                    // Show/Hide password eye button
+                    if (st.hoverId == 11) {
+                        brush->SetColor(hoverCol);
+                        dcTarget->FillRoundedRectangle(D2D1::RoundedRect(st.rcPwdEyeBtn, 4.0f, 4.0f), brush);
+                    }
+                    WCHAR eyeGlyph[2] = { st.showPasswordPlain ? static_cast<WCHAR>(0xED1A) : static_cast<WCHAR>(0xE7B3), 0 };
+                    brush->SetColor(st.hoverId == 11 ? textCol : subCol);
+                    dcTarget->DrawText(eyeGlyph, 1, g_secPopupFmtIcon, st.rcPwdEyeBtn, brush);
+
+                    // Cancel button
+                    brush->SetColor(st.hoverId == 13 ? hoverCol : cardCol);
+                    dcTarget->FillRoundedRectangle(D2D1::RoundedRect(st.rcPwdCancelBtn, 5.0f, 5.0f), brush);
+                    brush->SetColor(borderCol);
+                    dcTarget->DrawRoundedRectangle(D2D1::RoundedRect(st.rcPwdCancelBtn, 5.0f, 5.0f), brush, 1.0f);
+                    const wchar_t* cancelTxt = vi ? L"Hủy" : L"Cancel";
+                    brush->SetColor(textCol);
+                    dcTarget->DrawText(cancelTxt, static_cast<UINT32>(wcslen(cancelTxt)), g_secPopupFmtCenter, st.rcPwdCancelBtn, brush);
+
+                    // Submit Connect button
+                    bool pwdReady = !st.passwordInput.empty();
+                    D2D1_COLOR_F subBg = accentCol;
+                    if (!pwdReady) {
+                        subBg.a = 0.42f;
+                    } else if (st.hoverId == 12) {
+                        float adj = lt ? -0.06f : 0.08f;
+                        subBg.r = std::clamp(subBg.r + adj, 0.0f, 1.0f);
+                        subBg.g = std::clamp(subBg.g + adj, 0.0f, 1.0f);
+                        subBg.b = std::clamp(subBg.b + adj, 0.0f, 1.0f);
+                    }
+                    brush->SetColor(subBg);
+                    dcTarget->FillRoundedRectangle(D2D1::RoundedRect(st.rcPwdConnectBtn, 5.0f, 5.0f), brush);
+                    const wchar_t* connTxt = vi ? L"Kết nối" : L"Connect";
+                    brush->SetColor(!lt ? D2D1::ColorF(0.05f, 0.05f, 0.07f, pwdReady ? 1.0f : 0.65f)
+                                        : D2D1::ColorF(1.0f, 1.0f, 1.0f, pwdReady ? 1.0f : 0.75f));
+                    dcTarget->DrawText(connTxt, static_cast<UINT32>(wcslen(connTxt)), g_secPopupFmtCenter, st.rcPwdConnectBtn, brush);
                 }
 
                 // Wi-Fi networks list
@@ -7882,20 +9250,32 @@ void RenderWifiPopup(bool presentNow = true) {
                     dcTarget->DrawText(noNet, static_cast<UINT32>(wcslen(noNet)), g_secPopupFmtBody,
                                        D2D1::RectF(14.0f, st.listTopDip + 10.0f, st.dipW - 14.0f, st.listTopDip + 36.0f), brush);
                 } else {
+                    float rowYCursor = st.listTopDip;
                     for (int i = 0; i < visibleCount; ++i) {
                         int idx = st.scrollOffset + i;
                         if (idx >= static_cast<int>(st.networks.size())) break;
                         const auto& net = st.networks[idx];
-                        float y0 = st.listTopDip + i * st.rowHDip;
-                        D2D1_RECT_F rowR = D2D1::RectF(10.0f, y0 + 2.0f, st.dipW - 10.0f, y0 + st.rowHDip - 2.0f);
+                        bool selected = (st.selectedIdx == idx);
+                        bool expandThisRow = selected && (!net.isConnected || net.hasProfile);
+                        float y0 = rowYCursor;
+                        float thisRowH = st.rowHDip + (expandThisRow ? kSelRowExtraH : 0.0f);
+                        rowYCursor += thisRowH;
+                        D2D1_RECT_F rowR = D2D1::RectF(10.0f, y0 + 2.0f, st.dipW - 10.0f, y0 + thisRowH - 2.0f);
 
-                        bool hovered = (st.hoverId == 100 + idx);
-                        if (hovered) {
+                        bool rowHovered = (st.hoverId == 100 + idx || st.hoverId == 1000 + idx ||
+                                           (expandThisRow && (st.hoverId == 14 || st.hoverId == 15)));
+                        bool btnHovered = (st.hoverId == 1000 + idx);
+                        bool showActionBtn = selected || net.isConnected;
+                        if (rowHovered) {
                             brush->SetColor(hoverCol);
                             dcTarget->FillRoundedRectangle(D2D1::RoundedRect(rowR, 7.0f, 7.0f), brush);
-                        } else if (net.isConnected) {
+                        } else if (selected || net.isConnected) {
                             brush->SetColor(cardCol);
                             dcTarget->FillRoundedRectangle(D2D1::RoundedRect(rowR, 7.0f, 7.0f), brush);
+                        }
+                        if (selected) {
+                            brush->SetColor(borderCol);
+                            dcTarget->DrawRoundedRectangle(D2D1::RoundedRect(rowR, 7.0f, 7.0f), brush, 1.0f);
                         }
 
                         if (net.isConnected) {
@@ -7917,7 +9297,7 @@ void RenderWifiPopup(bool presentNow = true) {
                                            D2D1::RectF(22.0f, y0 + 8.0f, 44.0f, y0 + st.rowHDip - 8.0f), brush);
 
                         // SSID
-                        float rightColX = (hovered || net.isConnected) ? (st.dipW - 92.0f) : (st.dipW - 48.0f);
+                        float rightColX = showActionBtn ? (st.dipW - 92.0f) : (st.dipW - 18.0f);
                         brush->SetColor(textCol);
                         dcTarget->DrawText(net.ssid.c_str(), static_cast<UINT32>(net.ssid.size()), g_secPopupFmtBody,
                                            D2D1::RectF(48.0f, y0 + 6.0f, rightColX, y0 + 24.0f),
@@ -7939,21 +9319,92 @@ void RenderWifiPopup(bool presentNow = true) {
                                            D2D1::RectF(48.0f, y0 + 25.0f, rightColX, y0 + 41.0f),
                                            brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 
-                        // Right action pill on hover or connected
-                        if (hovered || net.isConnected) {
+                        // Right action button (only shown on selected or connected row; action fires only when clicking this button)
+                        if (showActionBtn) {
                             D2D1_RECT_F actR = D2D1::RectF(st.dipW - 88.0f, y0 + 11.0f, st.dipW - 16.0f, y0 + st.rowHDip - 11.0f);
-                            brush->SetColor(hovered ? (net.isConnected ? hoverCol : accentCol) : cardCol);
+                            D2D1_COLOR_F btnBg = net.isConnected
+                                                     ? (btnHovered ? hoverCol : cardCol)
+                                                     : accentCol;
+                            if (!net.isConnected && btnHovered) {
+                                float adj = lt ? -0.06f : 0.08f;
+                                btnBg.r = std::clamp(btnBg.r + adj, 0.0f, 1.0f);
+                                btnBg.g = std::clamp(btnBg.g + adj, 0.0f, 1.0f);
+                                btnBg.b = std::clamp(btnBg.b + adj, 0.0f, 1.0f);
+                            }
+                            brush->SetColor(btnBg);
                             dcTarget->FillRoundedRectangle(D2D1::RoundedRect(actR, 5.0f, 5.0f), brush);
+                            if (net.isConnected || btnHovered) {
+                                brush->SetColor(borderCol);
+                                dcTarget->DrawRoundedRectangle(D2D1::RoundedRect(actR, 5.0f, 5.0f), brush, 1.0f);
+                            }
                             const wchar_t* actTxt = net.isConnected
                                                         ? (vi ? L"Ngắt" : L"Disconnect")
-                                                        : (net.hasProfile ? (vi ? L"Kết nối" : L"Connect")
-                                                                          : (vi ? L"Cài đặt" : L"Settings"));
-                            bool darkTextOnAccent = hovered && !net.isConnected && !lt;
+                                                        : (vi ? L"Kết nối" : L"Connect");
+                            bool darkTextOnAccent = !net.isConnected && !lt;
                             brush->SetColor(darkTextOnAccent ? D2D1::ColorF(0.05f, 0.05f, 0.07f, 1.0f)
-                                                             : (hovered && !net.isConnected && lt ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
-                                                                                                  : textCol));
+                                                             : (!net.isConnected && lt ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                                                                                       : textCol));
                             dcTarget->DrawText(actTxt, static_cast<UINT32>(wcslen(actTxt)), g_secPopupFmtCenter, actR, brush);
                         }
+
+                        // Expanded bottom controls inside selected row: [x] Kết nối tự động + [Quên] (for saved profiles)
+                        if (expandThisRow) {
+                            float subRowTop = y0 + st.rowHDip;
+                            if (!net.isConnected) {
+                                float cbSize = 15.0f;
+                                float cbX = 48.0f;
+                                float cbY = subRowTop + 4.0f;
+                                st.rcAutoConnCheck = D2D1::RectF(cbX - 3.0f, subRowTop + 1.0f,
+                                                                 net.hasProfile ? (st.dipW - 94.0f) : (st.dipW - 18.0f),
+                                                                 subRowTop + kSelRowExtraH - 3.0f);
+                                D2D1_RECT_F boxR = D2D1::RectF(cbX, cbY, cbX + cbSize, cbY + cbSize);
+                                if (st.connectAutoChecked) {
+                                    brush->SetColor(accentCol);
+                                    dcTarget->FillRoundedRectangle(D2D1::RoundedRect(boxR, 3.5f, 3.5f), brush);
+                                    brush->SetColor(!lt ? D2D1::ColorF(0.05f, 0.05f, 0.07f, 1.0f)
+                                                        : D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f));
+                                    dcTarget->DrawLine(D2D1::Point2F(cbX + 3.2f, cbY + 7.8f),
+                                                       D2D1::Point2F(cbX + 6.4f, cbY + 11.0f), brush, 1.6f);
+                                    dcTarget->DrawLine(D2D1::Point2F(cbX + 6.2f, cbY + 11.0f),
+                                                       D2D1::Point2F(cbX + 11.8f, cbY + 4.4f), brush, 1.6f);
+                                } else {
+                                    brush->SetColor(st.hoverId == 14 ? hoverCol : cardCol);
+                                    dcTarget->FillRoundedRectangle(D2D1::RoundedRect(boxR, 3.5f, 3.5f), brush);
+                                    brush->SetColor(st.hoverId == 14 ? textCol : subCol);
+                                    dcTarget->DrawRoundedRectangle(D2D1::RoundedRect(boxR, 3.5f, 3.5f), brush, 1.1f);
+                                }
+                                const wchar_t* autoLbl = vi ? L"Kết nối tự động" : L"Connect automatically";
+                                brush->SetColor((st.hoverId == 14 || st.connectAutoChecked) ? textCol : subCol);
+                                dcTarget->DrawText(autoLbl, static_cast<UINT32>(wcslen(autoLbl)), g_secPopupFmtSmall,
+                                                   D2D1::RectF(cbX + cbSize + 7.0f, subRowTop + 2.0f,
+                                                               st.rcAutoConnCheck.right, subRowTop + kSelRowExtraH - 4.0f),
+                                                   brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                            }
+                            if (net.hasProfile) {
+                                st.rcForgetBtn = D2D1::RectF(st.dipW - 88.0f, subRowTop + 2.0f, st.dipW - 16.0f, subRowTop + kSelRowExtraH - 5.0f);
+                                brush->SetColor(st.hoverId == 15 ? hoverCol : cardCol);
+                                dcTarget->FillRoundedRectangle(D2D1::RoundedRect(st.rcForgetBtn, 4.5f, 4.5f), brush);
+                                brush->SetColor(borderCol);
+                                dcTarget->DrawRoundedRectangle(D2D1::RoundedRect(st.rcForgetBtn, 4.5f, 4.5f), brush, 0.9f);
+                                const wchar_t* fgTxt = vi ? L"Quên" : L"Forget";
+                                brush->SetColor(st.hoverId == 15 ? pal.mute : subCol);
+                                dcTarget->DrawText(fgTxt, static_cast<UINT32>(wcslen(fgTxt)), g_secPopupFmtCenter, st.rcForgetBtn, brush);
+                            }
+                        }
+                    }
+                    // Slim Fluent scrollbar indicator when list overflows
+                    if (maxScroll > 0 && visibleCount > 0) {
+                        float trackTop = st.listTopDip + 4.0f;
+                        float trackH = (rowYCursor - st.listTopDip) - 8.0f;
+                        float total = static_cast<float>(st.networks.size());
+                        float thumbH = std::max(18.0f, trackH * (static_cast<float>(visibleCount) / total));
+                        float thumbY = trackTop + (trackH - thumbH) * (static_cast<float>(st.scrollOffset) / static_cast<float>(maxScroll));
+                        D2D1_COLOR_F sbCol = subCol;
+                        sbCol.a *= 0.42f;
+                        brush->SetColor(sbCol);
+                        dcTarget->FillRoundedRectangle(
+                            D2D1::RoundedRect(D2D1::RectF(st.dipW - 6.0f, thumbY, st.dipW - 3.0f, thumbY + thumbH), 1.5f, 1.5f),
+                            brush);
                     }
                 }
 
@@ -7978,10 +9429,12 @@ void RenderWifiPopup(bool presentNow = true) {
                 const wchar_t* wfLbl = vi ? L"Cài đặt Wi-Fi" : L"Wi-Fi Settings";
                 brush->SetColor(accentCol);
                 dcTarget->DrawText(wfLbl, static_cast<UINT32>(wcslen(wfLbl)), g_secPopupFmtCenter, st.rcFooterRight, brush);
-
-                brush->Release();
             }
-            dcTarget->EndDraw();
+            HRESULT hrEnd = dcTarget->EndDraw();
+            if (hrEnd == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+                g_wifiPopupSurface.Release();
+                return;
+            }
 
             if (presentNow && !g_wifiPopupSurface.animActive) {
                 g_wifiPopupSurface.Present(g_secWifiPopupHwnd, posX, posY, 255);
@@ -7994,11 +9447,24 @@ constexpr UINT_PTR kTimerRefreshAudioPopup = 101;
 constexpr UINT_PTR kTimerRefreshWifiPopup = 102;
 constexpr UINT_PTR kTimerClearWifiNotice = 103;
 constexpr UINT_PTR kTimerLiveSyncAudioPopup = 104;
+constexpr UINT_PTR kTimerCheckPopupFocus = 105;
+constexpr UINT_PTR kTimerBlinkWifiCaret = 106;
+constexpr UINT_PTR kTimerVerifyWifiConnect = 107;
 
 void StopAudioPopupTimers(HWND hWnd) {
     if (!hWnd || !IsWindow(hWnd)) return;
     KillTimer(hWnd, kTimerRefreshAudioPopup);
     KillTimer(hWnd, kTimerLiveSyncAudioPopup);
+    KillTimer(hWnd, kTimerCheckPopupFocus);
+}
+
+void StopWifiPopupTimers(HWND hWnd) {
+    if (!hWnd || !IsWindow(hWnd)) return;
+    KillTimer(hWnd, kTimerRefreshWifiPopup);
+    KillTimer(hWnd, kTimerClearWifiNotice);
+    KillTimer(hWnd, kTimerCheckPopupFocus);
+    KillTimer(hWnd, kTimerBlinkWifiCaret);
+    KillTimer(hWnd, kTimerVerifyWifiConnect);
 }
 
 void UpdateAudioPopupPlayingState(AudioPopupState& st, bool snapAlpha) {
@@ -8067,8 +9533,8 @@ void CloseAllSecondaryPopups() {
         if (IsWindowVisible(g_secAudioPopupHwnd)) ShowWindow(g_secAudioPopupHwnd, SW_HIDE);
     }
     if (g_secWifiPopupHwnd && IsWindow(g_secWifiPopupHwnd)) {
-        KillTimer(g_secWifiPopupHwnd, kTimerRefreshWifiPopup);
-        KillTimer(g_secWifiPopupHwnd, kTimerClearWifiNotice);
+        StopWifiPopupTimers(g_secWifiPopupHwnd);
+        ClearWifiPasswordPrompt(g_wifiPopupState);
         if (IsWindowVisible(g_secWifiPopupHwnd)) ShowWindow(g_secWifiPopupHwnd, SW_HIDE);
     }
 }
@@ -8093,8 +9559,8 @@ void OpenOrToggleSecondaryAudioPopup(HWND hClickedWidget, HWND hSecTaskbar) {
 
     if (g_secWifiPopupHwnd && IsWindowVisible(g_secWifiPopupHwnd)) {
         g_wifiPopupSurface.animActive = false;
-        KillTimer(g_secWifiPopupHwnd, kTimerRefreshWifiPopup);
-        KillTimer(g_secWifiPopupHwnd, kTimerClearWifiNotice);
+        StopWifiPopupTimers(g_secWifiPopupHwnd);
+        ClearWifiPasswordPrompt(g_wifiPopupState);
         ShowWindow(g_secWifiPopupHwnd, SW_HIDE);
     }
 
@@ -8113,6 +9579,7 @@ void OpenOrToggleSecondaryAudioPopup(HWND hClickedWidget, HWND hSecTaskbar) {
     g_audioPopupState.hoverId = 0;
     g_audioPopupState.draggingSlider = false;
     g_audioPopupState.scrollOffset = 0;
+    g_audioPopupState.wheelAccum = 0;
     g_audioPopupState.fxPendingTargetId.clear();
     g_audioPopupState.fxPendingUntilTick = 0;
     g_audioPopupState.lastAudioPeakTick = 0;
@@ -8130,9 +9597,11 @@ void OpenOrToggleSecondaryAudioPopup(HWND hClickedWidget, HWND hSecTaskbar) {
     g_audioPopupSurface.Present(g_secAudioPopupHwnd, g_audioPopupSurface.baseX,
                                 g_audioPopupSurface.baseY + static_cast<int>(std::round(g_audioPopupSurface.animStartOffsetY)), 24);
     ShowWindow(g_secAudioPopupHwnd, SW_SHOW);
-    SetForegroundWindow(g_secAudioPopupHwnd);
+    if (!SetForegroundWindow(g_secAudioPopupHwnd)) {
+        SetTimer(g_secAudioPopupHwnd, kTimerCheckPopupFocus, 150, nullptr);
+    }
     SetTimer(g_secAudioPopupHwnd, kTimerLiveSyncAudioPopup, 180, nullptr);
-    if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+    SignalSysMonitorWake();
 }
 
 void OpenOrToggleSecondaryWifiPopup(HWND hClickedWidget, HWND hSecTaskbar) {
@@ -8147,8 +9616,8 @@ void OpenOrToggleSecondaryWifiPopup(HWND hClickedWidget, HWND hSecTaskbar) {
 
     if (IsWindowVisible(g_secWifiPopupHwnd) && g_wifiPopupState.anchorWidget == hClickedWidget) {
         g_wifiPopupSurface.animActive = false;
-        KillTimer(g_secWifiPopupHwnd, kTimerRefreshWifiPopup);
-        KillTimer(g_secWifiPopupHwnd, kTimerClearWifiNotice);
+        StopWifiPopupTimers(g_secWifiPopupHwnd);
+        ClearWifiPasswordPrompt(g_wifiPopupState);
         ShowWindow(g_secWifiPopupHwnd, SW_HIDE);
         return;
     }
@@ -8159,6 +9628,7 @@ void OpenOrToggleSecondaryWifiPopup(HWND hClickedWidget, HWND hSecTaskbar) {
         ShowWindow(g_secAudioPopupHwnd, SW_HIDE);
     }
 
+    ClearWifiPasswordPrompt(g_wifiPopupState);
     g_wifiPopupState.anchorWidget = hClickedWidget;
     g_wifiPopupState.anchorTaskbar = hSecTaskbar;
     CaptureLockedPopupAnchor(hClickedWidget, hSecTaskbar,
@@ -8170,7 +9640,11 @@ void OpenOrToggleSecondaryWifiPopup(HWND hClickedWidget, HWND hSecTaskbar) {
     g_wifiPopupState.lightTheme = g_wifiPopupState.palette.isLight;
     g_wifiPopupState.hasEthernet = g_hasActiveEthernet.load();
     g_wifiPopupState.hoverId = 0;
+    g_wifiPopupState.selectedIdx = -1;
+    g_wifiPopupState.connectAutoChecked = true;
+    g_wifiPopupState.pendingPwdVerify = false;
     g_wifiPopupState.scrollOffset = 0;
+    g_wifiPopupState.wheelAccum = 0;
     g_wifiPopupState.statusNotice.clear();
     QueryWifiNetworks(g_wifiPopupState.hasAdapter, g_wifiPopupState.networks, false);
 
@@ -8184,8 +9658,10 @@ void OpenOrToggleSecondaryWifiPopup(HWND hClickedWidget, HWND hSecTaskbar) {
     g_wifiPopupSurface.Present(g_secWifiPopupHwnd, g_wifiPopupSurface.baseX,
                                g_wifiPopupSurface.baseY + static_cast<int>(std::round(g_wifiPopupSurface.animStartOffsetY)), 24);
     ShowWindow(g_secWifiPopupHwnd, SW_SHOW);
-    SetForegroundWindow(g_secWifiPopupHwnd);
-    if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+    if (!SetForegroundWindow(g_secWifiPopupHwnd)) {
+        SetTimer(g_secWifiPopupHwnd, kTimerCheckPopupFocus, 150, nullptr);
+    }
+    SignalSysMonitorWake();
 }
 
 constexpr UINT kMsgRefreshWifiPopup = WM_APP + 77;
@@ -8216,7 +9692,33 @@ LRESULT CALLBACK SecondaryAudioPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
         float ratio = std::clamp((xDip - st.rcSliderTrack.left) / w, 0.0f, 1.0f);
         SetMasterVolumeScalar(ratio);
         RenderAudioPopup();
-        if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+        SignalSysMonitorWake();
+    };
+
+    auto activateAudioDevice = [&](int idx) {
+        if (idx < 0 || idx >= static_cast<int>(st.devices.size())) return;
+        const auto& clickedDev = st.devices[idx];
+        if (st.fxSoundManaging && !clickedDev.isFxVirtual && !st.fxExePath.empty()) {
+            // FxSound manages physical speakers: switch FxSound's physical speaker + configured per-device preset
+            if (SwitchFxSoundOutputDevice(st.fxExePath, clickedDev.name, clickedDev.fxPreset)) {
+                st.fxPendingTargetId = clickedDev.id;
+                st.fxPendingUntilTick = GetTickCount64() + 1800;
+                for (auto& d : st.devices) d.isFxTarget = false;
+                st.devices[idx].isFxTarget = true;
+                RenderAudioPopup();
+                SetTimer(hWnd, kTimerRefreshAudioPopup, 150, nullptr);
+            }
+        } else {
+            st.fxPendingTargetId.clear();
+            st.fxPendingUntilTick = 0;
+            if (SetDefaultAudioOutputDevice(clickedDev.id)) {
+                EnumerateAudioOutputDevices(st.devices, st.fxSoundManaging, st.fxExePath);
+                UpdateAudioPopupPlayingState(st, false);
+                RenderAudioPopup();
+                SetTimer(hWnd, kTimerLiveSyncAudioPopup, 180, nullptr);
+                SignalSysMonitorWake();
+            }
+        }
     };
 
     switch (uMsg) {
@@ -8225,13 +9727,15 @@ LRESULT CALLBACK SecondaryAudioPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                 g_audioPopupSurface.animActive = false;
                 StopAudioPopupTimers(hWnd);
                 if (st.draggingSlider) {
-                    ReleaseCapture();
                     st.draggingSlider = false;
+                    ReleaseCapture();
                 }
                 g_lastPopupDeactivateTick = GetTickCount64();
                 g_lastDeactivatedPopupKind = 2;
                 g_lastDeactivatedAnchor = st.anchorWidget;
                 ShowWindow(hWnd, SW_HIDE);
+            } else {
+                KillTimer(hWnd, kTimerCheckPopupFocus);
             }
             return 0;
 
@@ -8248,11 +9752,62 @@ LRESULT CALLBACK SecondaryAudioPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                 StopAudioPopupTimers(hWnd);
                 ShowWindow(hWnd, SW_HIDE);
                 return 0;
+            } else if (wParam == VK_LEFT || wParam == VK_RIGHT) {
+                AdjustMasterVolume(wParam == VK_RIGHT ? 0.02f : -0.02f);
+                RenderAudioPopup();
+                SignalSysMonitorWake();
+                return 0;
+            } else if (wParam == 'M') {
+                ToggleMasterMute();
+                UpdateAudioPopupPlayingState(st, false);
+                RenderAudioPopup();
+                SignalSysMonitorWake();
+                return 0;
+            } else if ((wParam == VK_UP || wParam == VK_DOWN) && !st.devices.empty()) {
+                int count = static_cast<int>(st.devices.size());
+                int curIdx = (st.hoverId >= 100 && st.hoverId < 100 + count) ? (st.hoverId - 100) : -1;
+                if (curIdx < 0) curIdx = (wParam == VK_DOWN) ? 0 : (count - 1);
+                else curIdx = std::clamp(curIdx + (wParam == VK_DOWN ? 1 : -1), 0, count - 1);
+                st.hoverId = 100 + curIdx;
+                if (curIdx < st.scrollOffset) st.scrollOffset = curIdx;
+                else if (curIdx >= st.scrollOffset + st.maxVisibleDevices) {
+                    st.scrollOffset = curIdx - st.maxVisibleDevices + 1;
+                }
+                RenderAudioPopup();
+                return 0;
+            } else if (wParam == VK_RETURN || wParam == VK_SPACE) {
+                if (st.hoverId >= 100) {
+                    activateAudioDevice(st.hoverId - 100);
+                    return 0;
+                }
             }
             break;
 
         case WM_TIMER:
-            if (wParam == kTimerRefreshAudioPopup) {
+            if (wParam == kTimerCheckPopupFocus) {
+                if (!IsWindowVisible(hWnd)) {
+                    KillTimer(hWnd, kTimerCheckPopupFocus);
+                    return 0;
+                }
+                if (GetForegroundWindow() == hWnd) {
+                    KillTimer(hWnd, kTimerCheckPopupFocus);
+                    return 0;
+                }
+                bool btnDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                               ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+                if (btnDown) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    RECT rcPop{};
+                    GetWindowRect(hWnd, &rcPop);
+                    if (!PtInRect(&rcPop, pt) && !PtInRect(&st.lockedWidgetRect, pt)) {
+                        g_audioPopupSurface.animActive = false;
+                        StopAudioPopupTimers(hWnd);
+                        ShowWindow(hWnd, SW_HIDE);
+                    }
+                }
+                return 0;
+            } else if (wParam == kTimerRefreshAudioPopup) {
                 KillTimer(hWnd, kTimerRefreshAudioPopup);
                 if (IsWindowVisible(hWnd)) {
                     auto prevDevices = st.devices;
@@ -8268,7 +9823,7 @@ LRESULT CALLBACK SecondaryAudioPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                         RenderAudioPopup();
                     }
                     SetTimer(hWnd, kTimerLiveSyncAudioPopup, 180, nullptr);
-                    if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+                    SignalSysMonitorWake();
                 }
                 return 0;
             } else if (wParam == kTimerLiveSyncAudioPopup) {
@@ -8292,7 +9847,7 @@ LRESULT CALLBACK SecondaryAudioPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                         needWake = true;
                     }
                 }
-                if (needWake && g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+                if (needWake) SignalSysMonitorWake();
                 return 0;
             }
             break;
@@ -8305,7 +9860,7 @@ LRESULT CALLBACK SecondaryAudioPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
                 UpdateAudioPopupPlayingState(st, false);
                 RenderAudioPopup();
                 SetTimer(hWnd, kTimerLiveSyncAudioPopup, 180, nullptr);
-                if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+                SignalSysMonitorWake();
             }
             return 0;
 
@@ -8347,54 +9902,34 @@ LRESULT CALLBACK SecondaryAudioPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             float yDip = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
             int id = hitTest(xDip, yDip);
             if (id == 1 || id == 5) {
+                g_audioPopupSurface.animActive = false;
                 StopAudioPopupTimers(hWnd);
                 ShowWindow(hWnd, SW_HIDE);
-                ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
+                LaunchMsSettingsUri(L"ms-settings:sound");
             } else if (id == 4) {
+                g_audioPopupSurface.animActive = false;
                 StopAudioPopupTimers(hWnd);
                 ShowWindow(hWnd, SW_HIDE);
-                ShellExecuteW(nullptr, L"open", L"sndvol.exe", nullptr, nullptr, SW_SHOWNORMAL);
+                LaunchSystem32Exe(L"sndvol.exe");
             } else if (id == 2) {
                 ToggleMasterMute();
                 UpdateAudioPopupPlayingState(st, false);
                 RenderAudioPopup();
-                if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+                SignalSysMonitorWake();
             } else if (id == 3) {
                 st.draggingSlider = true;
                 SetCapture(hWnd);
                 applySliderAtDipX(xDip);
             } else if (id >= 100) {
-                int idx = id - 100;
-                if (idx >= 0 && idx < static_cast<int>(st.devices.size())) {
-                    const auto& clickedDev = st.devices[idx];
-                    if (st.fxSoundManaging && !clickedDev.isFxVirtual && !st.fxExePath.empty()) {
-                        // FxSound manages physical speakers: switch FxSound's physical speaker + configured per-device preset
-                        SwitchFxSoundOutputDevice(st.fxExePath, clickedDev.name, clickedDev.fxPreset);
-                        st.fxPendingTargetId = clickedDev.id;
-                        st.fxPendingUntilTick = GetTickCount64() + 1800;
-                        for (auto& d : st.devices) d.isFxTarget = false;
-                        st.devices[idx].isFxTarget = true;
-                        RenderAudioPopup();
-                        SetTimer(hWnd, kTimerRefreshAudioPopup, 150, nullptr);
-                    } else {
-                        st.fxPendingTargetId.clear();
-                        st.fxPendingUntilTick = 0;
-                        SetDefaultAudioOutputDevice(clickedDev.id);
-                        EnumerateAudioOutputDevices(st.devices, st.fxSoundManaging, st.fxExePath);
-                        UpdateAudioPopupPlayingState(st, false);
-                        RenderAudioPopup();
-                        SetTimer(hWnd, kTimerLiveSyncAudioPopup, 180, nullptr);
-                        if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
-                    }
-                }
+                activateAudioDevice(id - 100);
             }
             return 0;
         }
 
         case WM_LBUTTONUP:
             if (st.draggingSlider) {
-                ReleaseCapture();
                 st.draggingSlider = false;
+                ReleaseCapture();
                 RenderAudioPopup();
             }
             return 0;
@@ -8405,15 +9940,27 @@ LRESULT CALLBACK SecondaryAudioPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             GetCursorPos(&pt);
             ScreenToClient(hWnd, &pt);
             float scale = st.dpi / 96.0f;
+            float xDip = static_cast<float>(pt.x) / scale;
             float yDip = static_cast<float>(pt.y) / scale;
             if (yDip >= st.devicesTopDip && static_cast<int>(st.devices.size()) > st.maxVisibleDevices) {
-                int maxScroll = static_cast<int>(st.devices.size()) - st.maxVisibleDevices;
-                st.scrollOffset = std::clamp(st.scrollOffset + (delta > 0 ? -1 : 1), 0, maxScroll);
-                RenderAudioPopup();
+                st.wheelAccum += delta;
+                int steps = st.wheelAccum / WHEEL_DELTA;
+                if (steps != 0) {
+                    st.wheelAccum -= steps * WHEEL_DELTA;
+                    int maxScroll = static_cast<int>(st.devices.size()) - st.maxVisibleDevices;
+                    st.scrollOffset = std::clamp(st.scrollOffset - steps, 0, maxScroll);
+                    st.hoverId = hitTest(xDip, yDip);
+                    RenderAudioPopup();
+                }
             } else {
-                AdjustMasterVolume(delta > 0 ? 0.02f : -0.02f);
-                RenderAudioPopup();
-                if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+                st.wheelAccum += delta;
+                int steps = st.wheelAccum / WHEEL_DELTA;
+                if (steps != 0) {
+                    st.wheelAccum -= steps * WHEEL_DELTA;
+                    AdjustMasterVolume(steps * 0.02f);
+                    RenderAudioPopup();
+                    SignalSysMonitorWake();
+                }
             }
             return 0;
         }
@@ -8426,15 +9973,35 @@ LRESULT CALLBACK SecondaryWifiPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
     auto hitTest = [&](float xDip, float yDip) -> int {
         if (PtInD2DRect(xDip, yDip, st.rcRefreshBtn)) return 1;
         if (PtInD2DRect(xDip, yDip, st.rcSettingsBtn)) return 2;
+        if (st.passwordPromptOpen) {
+            if (PtInD2DRect(xDip, yDip, st.rcPwdEyeBtn)) return 11;
+            if (PtInD2DRect(xDip, yDip, st.rcPwdConnectBtn)) return 12;
+            if (PtInD2DRect(xDip, yDip, st.rcPwdCancelBtn)) return 13;
+            if (PtInD2DRect(xDip, yDip, st.rcPwdInput)) return 10;
+        }
         if (PtInD2DRect(xDip, yDip, st.rcFooterLeft)) return 3;
         if (PtInD2DRect(xDip, yDip, st.rcFooterRight)) return 4;
+        if (st.rcAutoConnCheck.right > st.rcAutoConnCheck.left && PtInD2DRect(xDip, yDip, st.rcAutoConnCheck)) return 14;
+        if (st.rcForgetBtn.right > st.rcForgetBtn.left && PtInD2DRect(xDip, yDip, st.rcForgetBtn)) return 15;
         int visibleCount = static_cast<int>(std::min<size_t>(st.networks.size(), static_cast<size_t>(st.maxVisibleRows)));
+        float rowYCursor = st.listTopDip;
         for (int i = 0; i < visibleCount; ++i) {
             int idx = st.scrollOffset + i;
             if (idx >= static_cast<int>(st.networks.size())) break;
-            float y0 = st.listTopDip + i * st.rowHDip;
-            D2D1_RECT_F rowR = D2D1::RectF(10.0f, y0 + 2.0f, st.dipW - 10.0f, y0 + st.rowHDip - 2.0f);
-            if (PtInD2DRect(xDip, yDip, rowR)) return 100 + idx;
+            bool selected = (st.selectedIdx == idx);
+            bool expandThisRow = selected && (!st.networks[idx].isConnected || st.networks[idx].hasProfile);
+            float y0 = rowYCursor;
+            float thisRowH = st.rowHDip + (expandThisRow ? 28.0f : 0.0f);
+            rowYCursor += thisRowH;
+            D2D1_RECT_F rowR = D2D1::RectF(10.0f, y0 + 2.0f, st.dipW - 10.0f, y0 + thisRowH - 2.0f);
+            if (PtInD2DRect(xDip, yDip, rowR)) {
+                bool showActionBtn = selected || st.networks[idx].isConnected;
+                if (showActionBtn) {
+                    D2D1_RECT_F actR = D2D1::RectF(st.dipW - 88.0f, y0 + 11.0f, st.dipW - 16.0f, y0 + st.rowHDip - 11.0f);
+                    if (PtInD2DRect(xDip, yDip, actR)) return 1000 + idx;
+                }
+                return 100 + idx;
+            }
         }
         return 0;
     };
@@ -8444,39 +10011,398 @@ LRESULT CALLBACK SecondaryWifiPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
         SetTimer(hWnd, kTimerClearWifiNotice, delayMs + 900, nullptr);
     };
 
+    auto refreshNetworksPreservingHover = [&](bool triggerScan) {
+        std::wstring prevHoverSsid;
+        bool prevHoverWasBtn = false;
+        if (st.hoverId >= 1000 && (st.hoverId - 1000) < static_cast<int>(st.networks.size())) {
+            prevHoverSsid = st.networks[st.hoverId - 1000].ssid;
+            prevHoverWasBtn = true;
+        } else if (st.hoverId >= 100 && st.hoverId < 1000 && (st.hoverId - 100) < static_cast<int>(st.networks.size())) {
+            prevHoverSsid = st.networks[st.hoverId - 100].ssid;
+        }
+        std::wstring prevSelectedSsid;
+        if (st.selectedIdx >= 0 && st.selectedIdx < static_cast<int>(st.networks.size())) {
+            prevSelectedSsid = st.networks[st.selectedIdx].ssid;
+        }
+        QueryWifiNetworks(st.hasAdapter, st.networks, triggerScan);
+        st.selectedIdx = -1;
+        if (!prevSelectedSsid.empty()) {
+            for (int i = 0; i < static_cast<int>(st.networks.size()); ++i) {
+                if (st.networks[i].ssid == prevSelectedSsid) {
+                    st.selectedIdx = i;
+                    break;
+                }
+            }
+        }
+        if (!prevHoverSsid.empty()) {
+            st.hoverId = 0;
+            for (int i = 0; i < static_cast<int>(st.networks.size()); ++i) {
+                if (st.networks[i].ssid == prevHoverSsid) {
+                    bool hasBtn = (st.selectedIdx == i) || st.networks[i].isConnected;
+                    st.hoverId = (prevHoverWasBtn && hasBtn ? 1000 : 100) + i;
+                    break;
+                }
+            }
+        }
+    };
+
+    auto triggerWifiRescan = [&]() {
+        ModSettings s = GetSettings();
+        bool vi = UseVietnameseLabels(s);
+        st.statusNotice = vi ? L"Đang quét lại mạng Wi-Fi..." : L"Scanning Wi-Fi networks...";
+        st.statusNoticeExpireTick = GetTickCount64() + 1800;
+        refreshNetworksPreservingHover(true);
+        RenderWifiPopup();
+        scheduleWifiRefresh(1100);
+    };
+
+    auto submitWifiPassword = [&]() {
+        if (!st.passwordPromptOpen) return;
+        ModSettings s = GetSettings();
+        bool vi = UseVietnameseLabels(s);
+        const auto& target = st.passwordTargetNet;
+        bool isWep = (target.defaultCipherAlgo == DOT11_CIPHER_ALGO_WEP ||
+                      target.defaultCipherAlgo == DOT11_CIPHER_ALGO_WEP40 ||
+                      target.defaultCipherAlgo == DOT11_CIPHER_ALGO_WEP104);
+        size_t len = st.passwordInput.size();
+        if (isWep) {
+            if (len != 5 && len != 10 && len != 13 && len != 26) {
+                st.statusNotice = vi ? L"Khóa WEP cần 5, 10, 13 hoặc 26 ký tự" : L"WEP key must be 5, 10, 13, or 26 characters";
+                st.statusNoticeExpireTick = GetTickCount64() + 2600;
+                RenderWifiPopup();
+                SetTimer(hWnd, kTimerClearWifiNotice, 2700, nullptr);
+                return;
+            }
+        } else if (len < 8 || len > 64) {
+            st.statusNotice = vi ? L"Mật khẩu Wi-Fi cần từ 8 đến 63 ký tự" : L"Wi-Fi password must be 8–63 characters";
+            st.statusNoticeExpireTick = GetTickCount64() + 2600;
+            RenderWifiPopup();
+            SetTimer(hWnd, kTimerClearWifiNotice, 2700, nullptr);
+            return;
+        }
+
+        WifiNetworkItem targetCopy = target;
+        bool ok = ConnectWifiWithProfileXml(targetCopy, st.passwordInput, st.connectAutoChecked);
+        ClearWifiPasswordPrompt(st);
+        KillTimer(hWnd, kTimerBlinkWifiCaret);
+        if (ok) {
+            st.pendingPwdVerify = true;
+            st.pendingPwdVerifyAttempts = 0;
+            st.pendingPwdTargetNet = targetCopy;
+            st.statusNotice = (vi ? L"Đang kết nối " : L"Connecting to ") + targetCopy.ssid + L"...";
+            st.statusNoticeExpireTick = GetTickCount64() + 5500;
+            RenderWifiPopup();
+            SetTimer(hWnd, kTimerVerifyWifiConnect, 2400, nullptr);
+        } else {
+            st.statusNotice = (vi ? L"Không thể kết nối " : L"Failed to connect ") + targetCopy.ssid;
+            st.statusNoticeExpireTick = GetTickCount64() + 2800;
+            RenderWifiPopup();
+            SetTimer(hWnd, kTimerClearWifiNotice, 2900, nullptr);
+        }
+    };
+
+    auto openPasswordPromptForNet = [&](const WifiNetworkItem& net, int idx) {
+        ClearWifiPasswordPrompt(st);
+        st.passwordPromptOpen = true;
+        st.passwordTargetNet = net;
+        if (idx >= 0) st.selectedIdx = idx;
+        st.caretVisible = true;
+        SetForegroundWindow(hWnd);
+        SetTimer(hWnd, kTimerBlinkWifiCaret, 530, nullptr);
+        RenderWifiPopup();
+    };
+
+    auto activateWifiNetwork = [&](int idx) {
+        if (idx < 0 || idx >= static_cast<int>(st.networks.size())) return;
+        ModSettings s = GetSettings();
+        bool vi = UseVietnameseLabels(s);
+        WifiNetworkItem net = st.networks[idx];
+        st.pendingPwdVerify = false;
+        KillTimer(hWnd, kTimerVerifyWifiConnect);
+        if (net.isConnected) {
+            ClearWifiPasswordPrompt(st);
+            KillTimer(hWnd, kTimerBlinkWifiCaret);
+            if (ConnectOrDisconnectWifiItem(net)) {
+                st.statusNotice = (vi ? L"Đang ngắt kết nối " : L"Disconnecting ") + net.ssid + L"...";
+                st.statusNoticeExpireTick = GetTickCount64() + 2000;
+                RenderWifiPopup();
+                scheduleWifiRefresh(700);
+            } else {
+                st.statusNotice = vi ? L"Không thể ngắt kết nối Wi-Fi" : L"Failed to disconnect Wi-Fi";
+                st.statusNoticeExpireTick = GetTickCount64() + 2400;
+                RenderWifiPopup();
+                SetTimer(hWnd, kTimerClearWifiNotice, 2500, nullptr);
+            }
+        } else if (net.hasProfile && !net.profileName.empty()) {
+            ClearWifiPasswordPrompt(st);
+            KillTimer(hWnd, kTimerBlinkWifiCaret);
+            if (!st.connectAutoChecked) {
+                // User unchecked "Connect automatically" -> forget old saved profile & prompt for new password!
+                DeleteWifiProfile(net.ifaceGuid, net.profileName);
+                refreshNetworksPreservingHover(false);
+                if (net.isSecured && !net.isEnterprise) {
+                    st.statusNotice = (vi ? L"Đã xóa cấu hình cũ — nhập mật khẩu mới cho " : L"Cleared saved profile — enter password for ") + net.ssid;
+                    st.statusNoticeExpireTick = GetTickCount64() + 3500;
+                    openPasswordPromptForNet(net, st.selectedIdx);
+                } else if (!net.isSecured) {
+                    if (ConnectWifiWithProfileXml(net, L"", false)) {
+                        st.statusNotice = (vi ? L"Đang kết nối " : L"Connecting to ") + net.ssid + L"...";
+                        st.statusNoticeExpireTick = GetTickCount64() + 2500;
+                        RenderWifiPopup();
+                        scheduleWifiRefresh(1500);
+                    }
+                } else {
+                    g_wifiPopupSurface.animActive = false;
+                    StopWifiPopupTimers(hWnd);
+                    ShowWindow(hWnd, SW_HIDE);
+                    LaunchMsSettingsUri(L"ms-settings:network-wifi");
+                }
+                return;
+            }
+            if (ConnectOrDisconnectWifiItem(net)) {
+                st.pendingPwdVerify = net.isSecured && !net.isEnterprise;
+                st.pendingPwdVerifyAttempts = 0;
+                st.pendingPwdTargetNet = net;
+                st.statusNotice = (vi ? L"Đang kết nối " : L"Connecting to ") + net.ssid + L"...";
+                st.statusNoticeExpireTick = GetTickCount64() + 5500;
+                RenderWifiPopup();
+                if (st.pendingPwdVerify) {
+                    SetTimer(hWnd, kTimerVerifyWifiConnect, 2400, nullptr);
+                } else {
+                    scheduleWifiRefresh(1400);
+                }
+            } else {
+                st.statusNotice = (vi ? L"Không thể kết nối " : L"Failed to connect ") + net.ssid;
+                st.statusNoticeExpireTick = GetTickCount64() + 2500;
+                RenderWifiPopup();
+                SetTimer(hWnd, kTimerClearWifiNotice, 2600, nullptr);
+            }
+        } else if (!net.isSecured) {
+            // Open Wi-Fi network without saved profile -> create profile & connect directly
+            ClearWifiPasswordPrompt(st);
+            KillTimer(hWnd, kTimerBlinkWifiCaret);
+            if (ConnectWifiWithProfileXml(net, L"", st.connectAutoChecked)) {
+                st.statusNotice = (vi ? L"Đang kết nối " : L"Connecting to ") + net.ssid + L"...";
+                st.statusNoticeExpireTick = GetTickCount64() + 2500;
+                RenderWifiPopup();
+                scheduleWifiRefresh(1500);
+            } else {
+                st.statusNotice = (vi ? L"Không thể kết nối " : L"Failed to connect ") + net.ssid;
+                st.statusNoticeExpireTick = GetTickCount64() + 2500;
+                RenderWifiPopup();
+                SetTimer(hWnd, kTimerClearWifiNotice, 2600, nullptr);
+            }
+        } else if (net.isEnterprise) {
+            // 802.1X Enterprise network requires domain credentials/certificate -> open Windows Wi-Fi Settings
+            g_wifiPopupSurface.animActive = false;
+            StopWifiPopupTimers(hWnd);
+            ClearWifiPasswordPrompt(st);
+            ShowWindow(hWnd, SW_HIDE);
+            LaunchMsSettingsUri(L"ms-settings:network-wifi");
+        } else {
+            // Secured personal network without saved profile -> open inline password prompt right inside popup
+            st.statusNotice.clear();
+            st.statusNoticeExpireTick = 0;
+            openPasswordPromptForNet(net, idx);
+        }
+    };
+
     switch (uMsg) {
         case WM_ACTIVATE:
             if (LOWORD(wParam) == WA_INACTIVE) {
                 g_wifiPopupSurface.animActive = false;
-                KillTimer(hWnd, kTimerRefreshWifiPopup);
-                KillTimer(hWnd, kTimerClearWifiNotice);
+                StopWifiPopupTimers(hWnd);
+                ClearWifiPasswordPrompt(st);
                 g_lastPopupDeactivateTick = GetTickCount64();
                 g_lastDeactivatedPopupKind = 1;
                 g_lastDeactivatedAnchor = st.anchorWidget;
                 ShowWindow(hWnd, SW_HIDE);
+            } else {
+                KillTimer(hWnd, kTimerCheckPopupFocus);
             }
             return 0;
 
-        case WM_KEYDOWN:
-            if (wParam == VK_ESCAPE) {
-                g_wifiPopupSurface.animActive = false;
-                KillTimer(hWnd, kTimerRefreshWifiPopup);
-                KillTimer(hWnd, kTimerClearWifiNotice);
-                ShowWindow(hWnd, SW_HIDE);
+        case WM_CHAR:
+            if (st.passwordPromptOpen) {
+                wchar_t ch = static_cast<wchar_t>(wParam);
+                if (ch >= 0x20 && ch != 0x7F && st.passwordInput.size() < 64) {
+                    st.passwordInput.push_back(ch);
+                    st.caretVisible = true;
+                    RenderWifiPopup();
+                }
                 return 0;
             }
             break;
 
+        case WM_KEYDOWN:
+            if (st.passwordPromptOpen) {
+                if (wParam == VK_ESCAPE) {
+                    ClearWifiPasswordPrompt(st);
+                    KillTimer(hWnd, kTimerBlinkWifiCaret);
+                    RenderWifiPopup();
+                    return 0;
+                } else if (wParam == VK_RETURN) {
+                    submitWifiPassword();
+                    return 0;
+                } else if (wParam == VK_BACK) {
+                    if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) {
+                        if (!st.passwordInput.empty()) {
+                            SecureZeroMemory(st.passwordInput.data(), st.passwordInput.size() * sizeof(wchar_t));
+                            st.passwordInput.clear();
+                        }
+                    } else if (!st.passwordInput.empty()) {
+                        wchar_t last = st.passwordInput.back();
+                        st.passwordInput.pop_back();
+                        if (last >= 0xDC00 && last <= 0xDFFF && !st.passwordInput.empty() &&
+                            st.passwordInput.back() >= 0xD800 && st.passwordInput.back() <= 0xDBFF) {
+                            st.passwordInput.pop_back();
+                        }
+                    }
+                    st.caretVisible = true;
+                    RenderWifiPopup();
+                    return 0;
+                } else if (wParam == 'V' && ((GetKeyState(VK_CONTROL) & 0x8000) != 0)) {
+                    if (OpenClipboard(hWnd)) {
+                        HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+                        if (hData) {
+                            PCWSTR pClip = static_cast<PCWSTR>(GlobalLock(hData));
+                            if (pClip) {
+                                for (const wchar_t* p = pClip; *p && st.passwordInput.size() < 64; ++p) {
+                                    if (*p >= 0x20 && *p != 0x7F) st.passwordInput.push_back(*p);
+                                }
+                                GlobalUnlock(hData);
+                            }
+                        }
+                        CloseClipboard();
+                        st.caretVisible = true;
+                        RenderWifiPopup();
+                    }
+                    return 0;
+                }
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                g_wifiPopupSurface.animActive = false;
+                StopWifiPopupTimers(hWnd);
+                ClearWifiPasswordPrompt(st);
+                ShowWindow(hWnd, SW_HIDE);
+                return 0;
+            } else if (wParam == VK_F5) {
+                triggerWifiRescan();
+                return 0;
+            } else if ((wParam == VK_UP || wParam == VK_DOWN) && !st.networks.empty()) {
+                int count = static_cast<int>(st.networks.size());
+                int curIdx = (st.selectedIdx >= 0 && st.selectedIdx < count) ? st.selectedIdx : -1;
+                if (curIdx < 0) curIdx = (wParam == VK_DOWN) ? 0 : (count - 1);
+                else curIdx = std::clamp(curIdx + (wParam == VK_DOWN ? 1 : -1), 0, count - 1);
+                st.selectedIdx = curIdx;
+                st.hoverId = 100 + curIdx;
+                if (curIdx < st.scrollOffset) st.scrollOffset = curIdx;
+                else if (curIdx >= st.scrollOffset + st.maxVisibleRows) {
+                    st.scrollOffset = curIdx - st.maxVisibleRows + 1;
+                }
+                RenderWifiPopup();
+                return 0;
+            } else if (wParam == VK_RETURN || wParam == VK_SPACE) {
+                if (st.selectedIdx >= 0 && st.selectedIdx < static_cast<int>(st.networks.size())) {
+                    activateWifiNetwork(st.selectedIdx);
+                    return 0;
+                }
+            }
+            break;
+
         case WM_TIMER:
-            if (wParam == kTimerRefreshWifiPopup) {
+            if (wParam == kTimerVerifyWifiConnect) {
+                KillTimer(hWnd, kTimerVerifyWifiConnect);
+                if (!st.pendingPwdVerify || !IsWindowVisible(hWnd)) {
+                    st.pendingPwdVerify = false;
+                    return 0;
+                }
+                ModSettings s = GetSettings();
+                bool vi = UseVietnameseLabels(s);
+                st.hasEthernet = g_hasActiveEthernet.load();
+                refreshNetworksPreservingHover(false);
+                bool connectedTarget = false;
+                int targetIdx = -1;
+                for (int i = 0; i < static_cast<int>(st.networks.size()); ++i) {
+                    if (st.networks[i].ssid == st.pendingPwdTargetNet.ssid) {
+                        targetIdx = i;
+                        if (st.networks[i].isConnected) connectedTarget = true;
+                        break;
+                    }
+                }
+                if (connectedTarget) {
+                    st.pendingPwdVerify = false;
+                    st.statusNotice.clear();
+                    st.statusNoticeExpireTick = 0;
+                    RenderWifiPopup();
+                    SignalSysMonitorWake();
+                } else if (++st.pendingPwdVerifyAttempts < 2) {
+                    RenderWifiPopup();
+                    SetTimer(hWnd, kTimerVerifyWifiConnect, 2800, nullptr);
+                } else {
+                    // Handshake failed (e.g. wrong password) -> delete failed profile & re-open password prompt!
+                    WifiNetworkItem failedNet = st.pendingPwdTargetNet;
+                    st.pendingPwdVerify = false;
+                    std::wstring profToDel = !failedNet.profileName.empty() ? failedNet.profileName : failedNet.ssid;
+                    DeleteWifiProfile(failedNet.ifaceGuid, profToDel);
+                    refreshNetworksPreservingHover(false);
+                    targetIdx = -1;
+                    for (int i = 0; i < static_cast<int>(st.networks.size()); ++i) {
+                        if (st.networks[i].ssid == failedNet.ssid) {
+                            targetIdx = i;
+                            break;
+                        }
+                    }
+                    st.statusNotice = vi ? L"Sai mật khẩu hoặc không thể kết nối — nhập lại mật khẩu"
+                                         : L"Wrong password or connection failed — please re-enter";
+                    st.statusNoticeExpireTick = GetTickCount64() + 5000;
+                    openPasswordPromptForNet(failedNet, targetIdx);
+                    SetTimer(hWnd, kTimerClearWifiNotice, 5100, nullptr);
+                    SignalSysMonitorWake();
+                }
+                return 0;
+            } else if (wParam == kTimerBlinkWifiCaret) {
+                if (!st.passwordPromptOpen || !IsWindowVisible(hWnd)) {
+                    KillTimer(hWnd, kTimerBlinkWifiCaret);
+                    return 0;
+                }
+                st.caretVisible = !st.caretVisible;
+                RenderWifiPopup();
+                return 0;
+            } else if (wParam == kTimerCheckPopupFocus) {
+                if (!IsWindowVisible(hWnd)) {
+                    KillTimer(hWnd, kTimerCheckPopupFocus);
+                    return 0;
+                }
+                if (GetForegroundWindow() == hWnd) {
+                    KillTimer(hWnd, kTimerCheckPopupFocus);
+                    return 0;
+                }
+                bool btnDown = ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+                               ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+                if (btnDown) {
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    RECT rcPop{};
+                    GetWindowRect(hWnd, &rcPop);
+                    if (!PtInRect(&rcPop, pt) && !PtInRect(&st.lockedWidgetRect, pt)) {
+                        g_wifiPopupSurface.animActive = false;
+                        StopWifiPopupTimers(hWnd);
+                        ClearWifiPasswordPrompt(st);
+                        ShowWindow(hWnd, SW_HIDE);
+                    }
+                }
+                return 0;
+            } else if (wParam == kTimerRefreshWifiPopup) {
                 KillTimer(hWnd, kTimerRefreshWifiPopup);
                 if (IsWindowVisible(hWnd)) {
                     st.hasEthernet = g_hasActiveEthernet.load();
                     st.statusNotice.clear();
                     st.statusNoticeExpireTick = 0;
-                    QueryWifiNetworks(st.hasAdapter, st.networks, false);
+                    refreshNetworksPreservingHover(false);
                     RenderWifiPopup();
-                    if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+                    SignalSysMonitorWake();
                 }
                 return 0;
             } else if (wParam == kTimerClearWifiNotice) {
@@ -8495,15 +10421,16 @@ LRESULT CALLBACK SecondaryWifiPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
                 st.hasEthernet = g_hasActiveEthernet.load();
                 st.statusNotice.clear();
                 st.statusNoticeExpireTick = 0;
-                QueryWifiNetworks(st.hasAdapter, st.networks, false);
+                refreshNetworksPreservingHover(false);
                 RenderWifiPopup();
-                if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+                SignalSysMonitorWake();
             }
             return 0;
 
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
-                SetCursor(LoadCursorW(nullptr, st.hoverId != 0 ? MAKEINTRESOURCEW(32649) : IDC_ARROW));
+                PCWSTR cur = (st.hoverId == 10) ? IDC_IBEAM : (st.hoverId != 0 ? MAKEINTRESOURCEW(32649) : IDC_ARROW);
+                SetCursor(LoadCursorW(nullptr, cur));
                 return TRUE;
             }
             break;
@@ -8530,44 +10457,79 @@ LRESULT CALLBACK SecondaryWifiPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
             return 0;
 
         case WM_LBUTTONDOWN: {
-            ModSettings s = GetSettings();
-            bool vi = UseVietnameseLabels(s);
             float scale = st.dpi / 96.0f;
             float xDip = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             float yDip = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
             int id = hitTest(xDip, yDip);
             if (id == 1) {
-                st.statusNotice = vi ? L"Đang quét lại mạng Wi-Fi..." : L"Scanning Wi-Fi networks...";
-                st.statusNoticeExpireTick = GetTickCount64() + 1800;
-                QueryWifiNetworks(st.hasAdapter, st.networks, true);
-                RenderWifiPopup();
-                scheduleWifiRefresh(1100);
+                triggerWifiRescan();
             } else if (id == 2 || id == 4) {
+                g_wifiPopupSurface.animActive = false;
+                StopWifiPopupTimers(hWnd);
+                ClearWifiPasswordPrompt(st);
                 ShowWindow(hWnd, SW_HIDE);
-                ShellExecuteW(nullptr, L"open", L"ms-settings:network-wifi", nullptr, nullptr, SW_SHOWNORMAL);
+                LaunchMsSettingsUri(L"ms-settings:network-wifi");
             } else if (id == 3) {
+                g_wifiPopupSurface.animActive = false;
+                StopWifiPopupTimers(hWnd);
+                ClearWifiPasswordPrompt(st);
                 ShowWindow(hWnd, SW_HIDE);
-                ShellExecuteW(nullptr, L"open", L"ms-settings:network", nullptr, nullptr, SW_SHOWNORMAL);
+                LaunchMsSettingsUri(L"ms-settings:network");
+            } else if (id == 10) {
+                SetForegroundWindow(hWnd);
+                st.caretVisible = true;
+                RenderWifiPopup();
+            } else if (id == 11) {
+                st.showPasswordPlain = !st.showPasswordPlain;
+                st.caretVisible = true;
+                RenderWifiPopup();
+            } else if (id == 12) {
+                submitWifiPassword();
+            } else if (id == 13) {
+                ClearWifiPasswordPrompt(st);
+                KillTimer(hWnd, kTimerBlinkWifiCaret);
+                RenderWifiPopup();
+            } else if (id == 14) {
+                st.connectAutoChecked = !st.connectAutoChecked;
+                RenderWifiPopup();
+            } else if (id == 15) {
+                if (st.selectedIdx >= 0 && st.selectedIdx < static_cast<int>(st.networks.size())) {
+                    ModSettings s = GetSettings();
+                    bool vi = UseVietnameseLabels(s);
+                    WifiNetworkItem net = st.networks[st.selectedIdx];
+                    st.pendingPwdVerify = false;
+                    KillTimer(hWnd, kTimerVerifyWifiConnect);
+                    ClearWifiPasswordPrompt(st);
+                    KillTimer(hWnd, kTimerBlinkWifiCaret);
+                    if (net.isConnected) {
+                        ConnectOrDisconnectWifiItem(net);
+                    }
+                    std::wstring profName = !net.profileName.empty() ? net.profileName : net.ssid;
+                    if (DeleteWifiProfile(net.ifaceGuid, profName)) {
+                        st.statusNotice = (vi ? L"Đã quên mạng " : L"Forgot network ") + net.ssid;
+                        st.statusNoticeExpireTick = GetTickCount64() + 2400;
+                        refreshNetworksPreservingHover(false);
+                        RenderWifiPopup();
+                        SetTimer(hWnd, kTimerClearWifiNotice, 2500, nullptr);
+                        SignalSysMonitorWake();
+                    }
+                }
+            } else if (id >= 1000) {
+                activateWifiNetwork(id - 1000);
             } else if (id >= 100) {
                 int idx = id - 100;
                 if (idx >= 0 && idx < static_cast<int>(st.networks.size())) {
-                    WifiNetworkItem net = st.networks[idx];
-                    if (net.isConnected) {
-                        st.statusNotice = (vi ? L"Đang ngắt kết nối " : L"Disconnecting ") + net.ssid + L"...";
-                        st.statusNoticeExpireTick = GetTickCount64() + 2000;
-                        ConnectOrDisconnectWifiItem(net);
+                    bool changed = (st.selectedIdx != idx);
+                    if (st.passwordPromptOpen && st.passwordTargetNet.ssid != st.networks[idx].ssid) {
+                        ClearWifiPasswordPrompt(st);
+                        KillTimer(hWnd, kTimerBlinkWifiCaret);
+                        changed = true;
+                    }
+                    if (changed) {
+                        st.selectedIdx = idx;
+                        st.connectAutoChecked = true;
+                        st.hoverId = hitTest(xDip, yDip);
                         RenderWifiPopup();
-                        scheduleWifiRefresh(700);
-                    } else if (net.hasProfile && !net.profileName.empty()) {
-                        st.statusNotice = (vi ? L"Đang kết nối " : L"Connecting to ") + net.ssid + L"...";
-                        st.statusNoticeExpireTick = GetTickCount64() + 2500;
-                        ConnectOrDisconnectWifiItem(net);
-                        RenderWifiPopup();
-                        scheduleWifiRefresh(1400);
-                    } else {
-                        // New network without saved profile -> open native Wi-Fi settings for password entry
-                        ShowWindow(hWnd, SW_HIDE);
-                        ShellExecuteW(nullptr, L"open", L"ms-settings:network-wifi", nullptr, nullptr, SW_SHOWNORMAL);
                     }
                 }
             }
@@ -8577,9 +10539,19 @@ LRESULT CALLBACK SecondaryWifiPopupWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, 
         case WM_MOUSEWHEEL: {
             short delta = GET_WHEEL_DELTA_WPARAM(wParam);
             if (static_cast<int>(st.networks.size()) > st.maxVisibleRows) {
-                int maxScroll = static_cast<int>(st.networks.size()) - st.maxVisibleRows;
-                st.scrollOffset = std::clamp(st.scrollOffset + (delta > 0 ? -1 : 1), 0, maxScroll);
-                RenderWifiPopup();
+                st.wheelAccum += delta;
+                int steps = st.wheelAccum / WHEEL_DELTA;
+                if (steps != 0) {
+                    st.wheelAccum -= steps * WHEEL_DELTA;
+                    int maxScroll = static_cast<int>(st.networks.size()) - st.maxVisibleRows;
+                    st.scrollOffset = std::clamp(st.scrollOffset - steps, 0, maxScroll);
+                    POINT pt{};
+                    GetCursorPos(&pt);
+                    ScreenToClient(hWnd, &pt);
+                    float scale = st.dpi / 96.0f;
+                    st.hoverId = hitTest(static_cast<float>(pt.x) / scale, static_cast<float>(pt.y) / scale);
+                    RenderWifiPopup();
+                }
             }
             return 0;
         }
@@ -8620,10 +10592,10 @@ LRESULT CALLBACK SecondaryTrayWidgetWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
 
             if (inst && inst->hoverZone != newZone) {
                 if (inst->hoverZone == TrayHoverZone::Audio && newZone != TrayHoverZone::Audio) {
-                    g_volumeOsdExpiryTick.store(0);
+                    inst->volumeOsdExpiryTick = 0;
                 }
                 inst->hoverZone = newZone;
-                if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+                SignalSysMonitorWake();
             }
 
             TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hWnd, 0 };
@@ -8633,14 +10605,15 @@ LRESULT CALLBACK SecondaryTrayWidgetWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
 
         case WM_MOUSELEAVE: {
             bool needWake = false;
-            if (g_volumeOsdExpiryTick.exchange(0) != 0) {
+            if (inst && inst->volumeOsdExpiryTick != 0) {
+                inst->volumeOsdExpiryTick = 0;
                 needWake = true;
             }
             if (inst && inst->hoverZone != TrayHoverZone::None) {
                 inst->hoverZone = TrayHoverZone::None;
                 needWake = true;
             }
-            if (needWake && g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+            if (needWake) SignalSysMonitorWake();
             return 0;
         }
 
@@ -8668,11 +10641,13 @@ LRESULT CALLBACK SecondaryTrayWidgetWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
             short delta = GET_WHEEL_DELTA_WPARAM(wParam);
             float step = (delta > 0 ? 0.02f : -0.02f);
             AdjustMasterVolume(step);
-            g_volumeOsdExpiryTick.store(GetTickCount64() + 1200);
+            if (inst) {
+                inst->volumeOsdExpiryTick = GetTickCount64() + 1200;
+            }
             if (g_secAudioPopupHwnd && IsWindowVisible(g_secAudioPopupHwnd)) {
                 RenderAudioPopup();
             }
-            if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
+            SignalSysMonitorWake();
             return 0;
         }
 
@@ -8702,18 +10677,22 @@ LRESULT CALLBACK SecondaryTrayWidgetWndProc(HWND hWnd, UINT uMsg, WPARAM wParam,
 
                 POINT pt{};
                 GetCursorPos(&pt);
+                g_isContextMenuOpen = true;
                 SetForegroundWindow(hWnd);
                 int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hWnd, nullptr);
+                PostMessageW(hWnd, WM_NULL, 0, 0);
                 DestroyMenu(hMenu);
+                g_isContextMenuOpen = false;
+                if (g_shuttingDown) return 0;
 
                 if (cmd == 200) {
                     ToggleMasterMute();
                     if (g_secAudioPopupHwnd && IsWindowVisible(g_secAudioPopupHwnd)) RenderAudioPopup();
-                    if (g_sysMonitorWakeEvent) SetEvent(g_sysMonitorWakeEvent);
-                } else if (cmd == 201) ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
-                else if (cmd == 202) ShellExecuteW(nullptr, L"open", L"sndvol.exe", nullptr, nullptr, SW_SHOWNORMAL);
-                else if (cmd == 203) ShellExecuteW(nullptr, L"open", L"ms-settings:network", nullptr, nullptr, SW_SHOWNORMAL);
-                else if (cmd == 204) ShellExecuteW(nullptr, L"open", L"ms-settings:network-wifi", nullptr, nullptr, SW_SHOWNORMAL);
+                    SignalSysMonitorWake();
+                } else if (cmd == 201) LaunchMsSettingsUri(L"ms-settings:sound");
+                else if (cmd == 202) LaunchSystem32Exe(L"sndvol.exe");
+                else if (cmd == 203) LaunchMsSettingsUri(L"ms-settings:network");
+                else if (cmd == 204) LaunchMsSettingsUri(L"ms-settings:network-wifi");
             }
             return 0;
         }
@@ -8816,7 +10795,7 @@ void RenderStatsBitmapToLayeredWindow(
                     if (!c.botValue.empty()) {
                         brush->SetColor(c.botValueColor);
                         dcTarget->DrawText(c.botValue.c_str(), static_cast<UINT32>(c.botValue.size()),
-                                           c.topCentered ? fmtCenter : fmtValue, rBot, brush);
+                                           c.botCentered ? fmtCenter : fmtValue, rBot, brush);
                     }
                 }
             }
@@ -8830,7 +10809,11 @@ void RenderStatsBitmapToLayeredWindow(
                 curX += colGap;
             }
         }
-        dcTarget->EndDraw();
+        HRESULT hrEnd = dcTarget->EndDraw();
+        if (hrEnd == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+            surface.Release();
+            return;
+        }
         surface.Present(hWnd, targetX, targetY, 255);
     }
 }
@@ -8892,6 +10875,9 @@ void RenderSecondaryTrayBitmap(HWND hWidget,
         } else if (hasEthernet) {
             glyphWifi[0] = 0xE839; // Ethernet
             brush->SetColor(normalColor);
+        } else if (hasNetwork) {
+            glyphWifi[0] = 0xE774; // Globe (USB tethering / cellular / other active link)
+            brush->SetColor(normalColor);
         } else {
             glyphWifi[0] = 0xEB55; // Offline
             brush->SetColor(dimColor);
@@ -8938,7 +10924,11 @@ void RenderSecondaryTrayBitmap(HWND hWidget,
             dcTarget->DrawText(volStr, static_cast<UINT32>(wcslen(volStr)), fmtOsd, rOsd, brush);
         }
 
-        dcTarget->EndDraw();
+        HRESULT hrEnd = dcTarget->EndDraw();
+        if (hrEnd == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+            inst.traySurface.Release();
+            return;
+        }
         inst.traySurface.Present(hWidget, targetX, targetY, 255);
     }
 }
@@ -9159,16 +11149,29 @@ void RunSecondaryClockUiaLoop() {
     IUIAutomation* pUia = nullptr;
     CoCreateInstance(kClsidCUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
                      kIidIUIAutomation, reinterpret_cast<void**>(&pUia));
+    if (!pUia) {
+        if (SUCCEEDED(hrCo)) CoUninitialize();
+        return;
+    }
+
+    // Set UIA transaction timeout (1500ms) via IUIAutomation2 so a hung taskbar never blocks unload
+    static constexpr GUID kIidIUIAutomation2 =
+        { 0x34723aff, 0x0c9d, 0x49d0, { 0x98, 0x96, 0x7a, 0xb5, 0x2d, 0xf8, 0xcd, 0x8a } };
+    IUIAutomation2* pUia2 = nullptr;
+    if (SUCCEEDED(pUia->QueryInterface(kIidIUIAutomation2, reinterpret_cast<void**>(&pUia2))) && pUia2) {
+        pUia2->put_TransactionTimeout(1500);
+        pUia2->Release();
+    }
 
     IUIAutomationCacheRequest* pCacheReq = nullptr;
-    if (pUia && SUCCEEDED(pUia->CreateCacheRequest(&pCacheReq)) && pCacheReq) {
+    if (SUCCEEDED(pUia->CreateCacheRequest(&pCacheReq)) && pCacheReq) {
         pCacheReq->AddProperty(UIA_BoundingRectanglePropertyId);
         pCacheReq->AddProperty(UIA_ClassNamePropertyId);
     }
 
     while (!g_shuttingDown) {
         ModSettings s = GetSettings();
-        if (pUia && (s.enableTaskbarSystemStats || s.enableSecondaryMonitorTray || s.enableSecondaryMonitorStats)) {
+        if (s.enableTaskbarSystemStats || s.enableSecondaryMonitorTray || s.enableSecondaryMonitorStats) {
             bool anyChanged = false;
             if (s.enableTaskbarSystemStats) {
                 HWND hPri = g_primaryTrayHwndForUia.load();
@@ -9198,23 +11201,20 @@ void RunSecondaryClockUiaLoop() {
                     }
                 }
             }
-            if (anyChanged && g_sysMonitorWakeEvent) {
-                SetEvent(g_sysMonitorWakeEvent);
+            if (anyChanged) {
+                SignalSysMonitorWake();
             }
         }
-        if (g_sysMonitorStopEvent) {
-            if (WaitForSingleObject(g_sysMonitorStopEvent, 1200) == WAIT_OBJECT_0) break;
-        } else {
-            Sleep(1200);
-        }
+        if (WaitSysMonitorStop(1200)) break;
     }
 
     if (pCacheReq) pCacheReq->Release();
-    if (pUia) pUia->Release();
+    pUia->Release();
     if (SUCCEEDED(hrCo)) CoUninitialize();
 }
 
 void RunTaskbarSystemMonitorLoop() {
+    g_sysMonitorThreadId.store(GetCurrentThreadId());
     // 1. Verify this explorer.exe actually owns Shell_TrayWnd (prevents duplicate overlapping widgets
     //    when Windows spawns secondary explorer.exe processes for File Explorer / /factory / Control Panel)
     const DWORD myPid = GetCurrentProcessId();
@@ -9224,23 +11224,28 @@ void RunTaskbarSystemMonitorLoop() {
             DWORD trayPid = 0;
             GetWindowThreadProcessId(hTray, &trayPid);
             if (trayPid != 0 && trayPid != myPid) {
-                if (g_sysMonitorStopEvent) SetEvent(g_sysMonitorStopEvent);
+                SignalSysMonitorStop();
+                g_sysMonitorThreadId.store(0);
                 return;
             }
             if (trayPid == myPid) {
                 break;
             }
         }
-        if (g_sysMonitorStopEvent) {
-            if (WaitForSingleObject(g_sysMonitorStopEvent, 250) == WAIT_OBJECT_0) return;
-        } else {
-            Sleep(250);
+        if (WaitSysMonitorStop(250)) {
+            g_sysMonitorThreadId.store(0);
+            return;
         }
     }
-    if (g_shuttingDown) return;
+    if (g_shuttingDown) {
+        g_sysMonitorThreadId.store(0);
+        return;
+    }
 
-    // 2. Cross-process / cross-mod single-instance mutex so two instances can never display overlapping widgets
-    HANDLE hSingleInstMutex = CreateMutexW(nullptr, FALSE, L"Local\\VnLunarAlmanac_TaskbarMonitor_Mutex");
+    // 2. Per-shell-PID single-instance mutex so two copies in the same explorer never overlap
+    WCHAR mutexName[96]{};
+    _snwprintf_s(mutexName, _TRUNCATE, L"Local\\VnLunarAlmanac_TaskbarMonitor_Mutex_%lu", myPid);
+    HANDLE hSingleInstMutex = CreateMutexW(nullptr, FALSE, mutexName);
     bool ownsSingleInstMutex = false;
     if (hSingleInstMutex) {
         ULONGLONG waitStart = GetTickCount64();
@@ -9250,20 +11255,22 @@ void RunTaskbarSystemMonitorLoop() {
                 ownsSingleInstMutex = true;
                 break;
             }
-            if (g_sysMonitorStopEvent && WaitForSingleObject(g_sysMonitorStopEvent, 0) == WAIT_OBJECT_0) {
+            if (WaitSysMonitorStop(0)) {
                 CloseHandle(hSingleInstMutex);
+                g_sysMonitorThreadId.store(0);
                 return;
             }
             if (GetTickCount64() - waitStart >= 1500ULL) {
-                // Another active mod copy already owns the taskbar widgets -> exit cleanly without duplicating
                 CloseHandle(hSingleInstMutex);
-                if (g_sysMonitorStopEvent) SetEvent(g_sysMonitorStopEvent);
+                SignalSysMonitorStop();
+                g_sysMonitorThreadId.store(0);
                 return;
             }
         }
         if (g_shuttingDown) {
             if (ownsSingleInstMutex) ReleaseMutex(hSingleInstMutex);
             CloseHandle(hSingleInstMutex);
+            g_sysMonitorThreadId.store(0);
             return;
         }
     }
@@ -9336,43 +11343,35 @@ void RunTaskbarSystemMonitorLoop() {
         }
     }
 
+    auto isSystemFontInstalled = [&](PCWSTR familyName) -> bool {
+        if (!dwriteFactory || !familyName) return false;
+        IDWriteFontCollection* pColl = nullptr;
+        if (FAILED(dwriteFactory->GetSystemFontCollection(&pColl, FALSE)) || !pColl) return false;
+        UINT32 idx = 0;
+        BOOL exists = FALSE;
+        HRESULT hr = pColl->FindFamilyName(familyName, &idx, &exists);
+        pColl->Release();
+        return SUCCEEDED(hr) && exists != FALSE;
+    };
+
+    PCWSTR iconFontFamily = isSystemFontInstalled(L"Segoe Fluent Icons") ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
+    PCWSTR uiVarFontFamily = isSystemFontInstalled(L"Segoe UI Variable Text") ? L"Segoe UI Variable Text" : L"Segoe UI";
+
     IDWriteTextFormat* fmtTrayGlyph = nullptr;
-    IDWriteTextFormat* fmtTrayText = nullptr;
     IDWriteTextFormat* fmtTrayOsd = nullptr;
     if (dwriteFactory) {
-        if (FAILED(dwriteFactory->CreateTextFormat(L"Segoe Fluent Icons", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                                  DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                  13.5f, L"en-US", &fmtTrayGlyph)) || !fmtTrayGlyph) {
-            dwriteFactory->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
-                                            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                            13.5f, L"en-US", &fmtTrayGlyph);
-        }
+        dwriteFactory->CreateTextFormat(iconFontFamily, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                        13.5f, L"en-US", &fmtTrayGlyph);
         if (fmtTrayGlyph) {
             fmtTrayGlyph->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             fmtTrayGlyph->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             fmtTrayGlyph->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         }
 
-        if (FAILED(dwriteFactory->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                                  DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                  11.5f, L"en-US", &fmtTrayText)) || !fmtTrayText) {
-            dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                                            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                            11.5f, L"en-US", &fmtTrayText);
-        }
-        if (fmtTrayText) {
-            fmtTrayText->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            fmtTrayText->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-            fmtTrayText->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        }
-
-        if (FAILED(dwriteFactory->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                                                  DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                                  10.5f, L"en-US", &fmtTrayOsd)) || !fmtTrayOsd) {
-            dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
-                                            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                            10.5f, L"en-US", &fmtTrayOsd);
-        }
+        dwriteFactory->CreateTextFormat(uiVarFontFamily, nullptr, DWRITE_FONT_WEIGHT_BOLD,
+                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
+                                        10.5f, L"en-US", &fmtTrayOsd);
         if (fmtTrayOsd) {
             fmtTrayOsd->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             fmtTrayOsd->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -9424,7 +11423,7 @@ void RunTaskbarSystemMonitorLoop() {
         dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                         10.5f, L"vi-VN", &g_secPopupFmtSmall);
-        dwriteFactory->CreateTextFormat(L"Segoe MDL2 Assets", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+        dwriteFactory->CreateTextFormat(iconFontFamily, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
                                         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
                                         14.5f, L"", &g_secPopupFmtIcon);
         dwriteFactory->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -9566,11 +11565,12 @@ void RunTaskbarSystemMonitorLoop() {
         }
         if (hw) {
             SetWindowLongPtrW(hw, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pInst));
+            RegisterActiveMenuHwnd(hw);
         }
         return hw;
     };
 
-    auto createSecondaryStatsWidget = [&]() -> HWND {
+    auto createSecondaryStatsWidget = [&](SecondaryTrayInstance* pInst) -> HWND {
         if (!statsClassReg) return nullptr;
         HWND hw = nullptr;
         if (pCreateWindowInBand) {
@@ -9591,24 +11591,36 @@ void RunTaskbarSystemMonitorLoop() {
                 0, 0, 0, 0,
                 nullptr, nullptr, hInst, nullptr);
         }
+        if (hw) {
+            SetWindowLongPtrW(hw, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(pInst));
+            RegisterActiveMenuHwnd(hw);
+        }
         return hw;
     };
 
     std::vector<std::unique_ptr<SecondaryTrayInstance>> secondaryInstances;
 
-    HWINEVENTHOOK hTrayEventHook = nullptr;
+    HWINEVENTHOOK hTrayShowHideHook = nullptr;
+    HWINEVENTHOOK hTrayLocHook = nullptr;
     DWORD hookedTrayTid = 0;
     auto ensureTrayWinEventHook = [&](HWND hTrayWnd) {
         if (!hTrayWnd) return;
         DWORD pid = 0;
         DWORD tid = GetWindowThreadProcessId(hTrayWnd, &pid);
         if (tid != 0 && tid != hookedTrayTid) {
-            if (hTrayEventHook) {
-                UnhookWinEvent(hTrayEventHook);
-                hTrayEventHook = nullptr;
+            if (hTrayShowHideHook) {
+                UnhookWinEvent(hTrayShowHideHook);
+                hTrayShowHideHook = nullptr;
             }
-            hTrayEventHook = SetWinEventHook(
-                EVENT_OBJECT_CREATE, EVENT_OBJECT_LOCATIONCHANGE,
+            if (hTrayLocHook) {
+                UnhookWinEvent(hTrayLocHook);
+                hTrayLocHook = nullptr;
+            }
+            hTrayShowHideHook = SetWinEventHook(
+                EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE,
+                nullptr, TrayWinEventProc, pid, tid, WINEVENT_OUTOFCONTEXT);
+            hTrayLocHook = SetWinEventHook(
+                EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
                 nullptr, TrayWinEventProc, pid, tid, WINEVENT_OUTOFCONTEXT);
             hookedTrayTid = tid;
         }
@@ -9648,6 +11660,8 @@ void RunTaskbarSystemMonitorLoop() {
     bool hasAnimPrimaryStatsX = false;
     bool lastRenderedLightTheme = false;
     float lastRenderedDpi = 0.0f;
+    int lastAudioPopupVolPct = -1;
+    bool lastAudioPopupMuted = false;
 
     auto sampleMetricsNow = [&](ModSettings const& s) {
         ULONGLONG now = GetTickCount64();
@@ -9690,35 +11704,35 @@ void RunTaskbarSystemMonitorLoop() {
 
         if (s.showGpuStats && pdhCollected && hGpuCounter && pPdhGetFormattedCounterArrayW) {
             DWORD bufSize = 0, itemCount = 0;
-            if (pPdhGetFormattedCounterArrayW(hGpuCounter, kPdhFmtDouble, &bufSize, &itemCount, nullptr) == kPdhMoreData && bufSize > 0) {
+            PDH_STATUS_T st = pPdhGetFormattedCounterArrayW(hGpuCounter, kPdhFmtDouble, &bufSize, &itemCount, nullptr);
+            for (int attempt = 0; attempt < 2 && st == kPdhMoreData && bufSize > 0 && bufSize <= 16 * 1024 * 1024; ++attempt) {
                 std::vector<BYTE> buf(bufSize);
                 auto* items = reinterpret_cast<PdhFmtCounterValueItemW*>(buf.data());
-                if (pPdhGetFormattedCounterArrayW(hGpuCounter, kPdhFmtDouble, &bufSize, &itemCount, items) == 0) {
-                    std::unordered_map<DWORD, double> procGpu;
+                st = pPdhGetFormattedCounterArrayW(hGpuCounter, kPdhFmtDouble, &bufSize, &itemCount, items);
+                if (st == 0) {
+                    // Sum across PIDs per physical GPU engine (luid + phys + eng + engtype), then take max engine load (matches Task Manager)
+                    std::unordered_map<std::wstring, double> engineGpu;
                     for (DWORD i = 0; i < itemCount; i++) {
                         if ((items[i].FmtValue.CStatus == 0 || items[i].FmtValue.CStatus == 1) &&
                             items[i].FmtValue.doubleValue > 0.0001 && items[i].szName) {
-                            PCWSTR p = items[i].szName;
-                            if (wcsncmp(p, L"pid_", 4) == 0) {
-                                p += 4;
-                                DWORD pid = 0;
-                                while (*p >= L'0' && *p <= L'9') {
-                                    pid = pid * 10 + (*p - L'0');
-                                    p++;
-                                }
-                                procGpu[pid] += items[i].FmtValue.doubleValue;
-                            }
+                            PCWSTR pEng = wcsstr(items[i].szName, L"_luid_");
+                            std::wstring engineKey = pEng ? std::wstring(pEng) : std::wstring(items[i].szName);
+                            engineGpu[engineKey] += items[i].FmtValue.doubleValue;
                         }
                     }
-                    double totalGpu = 0.0;
-                    for (const auto& kv : procGpu) {
-                        totalGpu += std::min(100.0, kv.second);
+                    double maxEngineGpu = 0.0;
+                    for (const auto& kv : engineGpu) {
+                        maxEngineGpu = std::max(maxEngineGpu, std::min(100.0, kv.second));
                     }
-                    metrics.gpuPercent = std::clamp(static_cast<int>(totalGpu + 0.5), 0, 100);
+                    metrics.gpuPercent = std::clamp(static_cast<int>(maxEngineGpu + 0.5), 0, 100);
+                    break;
                 }
             }
         }
 
+        if (!s.showNetStats) {
+            prevNetTick = 0;
+        }
         if (s.showNetStats) {
             uint64_t curIn = 0, curOut = 0;
             uint32_t curSig = 0;
@@ -9807,7 +11821,7 @@ void RunTaskbarSystemMonitorLoop() {
         }
         const auto& cols = cachedCols;
         float dipW = cachedDipW;
-        float dipH = 36.0f;
+        float baseDipH = 36.0f;
 
         // =========================================================================
         // 1. Primary Taskbar Stats Presentation (hWidget)
@@ -9825,13 +11839,17 @@ void RunTaskbarSystemMonitorLoop() {
 
                     float dpi = static_cast<float>(GetWindowDpiSafe(hTrayWnd));
                     float scale = dpi / 96.0f;
+                    if (lastRenderedDpi > 0.5f && std::abs(dpi - lastRenderedDpi) > 0.5f) {
+                        g_primaryTrayMargin.store(0);
+                    }
 
+                    float primaryDipH = baseDipH;
                     int pxW = std::max(32, static_cast<int>(std::ceil(dipW * scale)));
-                    int pxH = std::max(24, static_cast<int>(std::ceil(dipH * scale)));
+                    int pxH = std::max(24, static_cast<int>(std::ceil(primaryDipH * scale)));
                     int trayH = rcTray.bottom - rcTray.top;
                     if (pxH > trayH - 4) {
                         pxH = std::max(22, trayH - 4);
-                        dipH = static_cast<float>(pxH) / scale;
+                        primaryDipH = static_cast<float>(pxH) / scale;
                     }
 
                     // Auto-Hide Taskbar & Fullscreen visibility check
@@ -9911,7 +11929,7 @@ void RunTaskbarSystemMonitorLoop() {
                         if (needBitmapRedraw) {
                             RenderStatsBitmapToLayeredWindow(
                                 hWidget, primaryStatsSurface, cols, d2dFactory, fmtLabel, fmtValue, fmtCenter,
-                                pxW, pxH, dipW, dipH, dpi, lightTheme, padX, colGap, targetX, targetY);
+                                pxW, pxH, dipW, primaryDipH, dpi, lightTheme, padX, colGap, targetX, targetY);
                             lastRenderedPxW = pxW;
                             lastRenderedPxH = pxH;
                             lastRenderedLightTheme = lightTheme;
@@ -9975,8 +11993,16 @@ void RunTaskbarSystemMonitorLoop() {
                 }
                 (*it)->traySurface.Release();
                 (*it)->statsSurface.Release();
-                if ((*it)->hTrayWidget && IsWindow((*it)->hTrayWidget)) DestroyWindow((*it)->hTrayWidget);
-                if ((*it)->hStatsWidget && IsWindow((*it)->hStatsWidget)) DestroyWindow((*it)->hStatsWidget);
+                if ((*it)->hTrayWidget && IsWindow((*it)->hTrayWidget)) {
+                    UnregisterActiveMenuHwnd((*it)->hTrayWidget);
+                    SetWindowLongPtrW((*it)->hTrayWidget, GWLP_USERDATA, 0);
+                    DestroyWindow((*it)->hTrayWidget);
+                }
+                if ((*it)->hStatsWidget && IsWindow((*it)->hStatsWidget)) {
+                    UnregisterActiveMenuHwnd((*it)->hStatsWidget);
+                    SetWindowLongPtrW((*it)->hStatsWidget, GWLP_USERDATA, 0);
+                    DestroyWindow((*it)->hStatsWidget);
+                }
                 it = secondaryInstances.erase(it);
             } else {
                 ++it;
@@ -9995,8 +12021,15 @@ void RunTaskbarSystemMonitorLoop() {
             if (!found) {
                 auto newInst = std::make_unique<SecondaryTrayInstance>();
                 newInst->hSecondaryTray = hSec;
+                newInst->userOffsetX = g_secUserOffsetX.load();
                 secondaryInstances.push_back(std::move(newInst));
             }
+        }
+
+        {
+            AcquireSRWLockExclusive(&g_watchedTraysLock);
+            g_watchedSecondaryTrayHwnds = currentSecTrays;
+            ReleaseSRWLockExclusive(&g_watchedTraysLock);
         }
 
         bool curWifi = g_hasActiveWifi.load();
@@ -10005,7 +12038,24 @@ void RunTaskbarSystemMonitorLoop() {
         float curMasterVol = g_liveMasterVolume.load();
         bool curMuted = g_liveMasterMuted.load();
         int curVolPct = std::clamp(static_cast<int>(curMasterVol * 100.0f + 0.5f), 0, 100);
-        bool showVolOsd = (GetTickCount64() < g_volumeOsdExpiryTick.load());
+        ULONGLONG nowOsdTick = GetTickCount64();
+
+        // Sync audio device/volume changes once per frame (outside secondary monitor loop so 3+ monitors never miss or double-redraw)
+        bool audioPopupVolChanged = (curVolPct != lastAudioPopupVolPct) || (curMuted != lastAudioPopupMuted);
+        lastAudioPopupVolPct = curVolPct;
+        lastAudioPopupMuted = curMuted;
+        if (g_audioDefaultDeviceChanged.exchange(false)) {
+            RebindAudioEndpointVolume();
+            if (g_secAudioPopupHwnd && IsWindowVisible(g_secAudioPopupHwnd) && !g_audioPopupState.draggingSlider) {
+                EnumerateAudioOutputDevices(g_audioPopupState.devices, g_audioPopupState.fxSoundManaging, g_audioPopupState.fxExePath);
+                ApplyPendingFxTarget(g_audioPopupState);
+                UpdateAudioPopupPlayingState(g_audioPopupState, false);
+                RenderAudioPopup();
+                SetTimer(g_secAudioPopupHwnd, kTimerLiveSyncAudioPopup, 180, nullptr);
+            }
+        } else if (audioPopupVolChanged && g_secAudioPopupHwnd && IsWindowVisible(g_secAudioPopupHwnd) && !g_audioPopupState.draggingSlider) {
+            RenderAudioPopup();
+        }
 
         {
             std::lock_guard<std::mutex> lock(g_secClockMarginMutex);
@@ -10018,6 +12068,11 @@ void RunTaskbarSystemMonitorLoop() {
             SecondaryTrayInstance& inst = *instPtr;
             HWND hSec = inst.hSecondaryTray;
             if (!hSec || !IsWindow(hSec)) continue;
+            if (!IsWindowVisible(hSec) || IsWindowCloakedByDwm(hSec)) {
+                if (inst.hTrayWidget && IsWindowVisible(inst.hTrayWidget)) ShowWindow(inst.hTrayWidget, SW_HIDE);
+                if (inst.hStatsWidget && IsWindowVisible(inst.hStatsWidget)) ShowWindow(inst.hStatsWidget, SW_HIDE);
+                continue;
+            }
 
             // Visibility and Auto-Hide check for this secondary monitor
             RECT rcSec{};
@@ -10090,9 +12145,10 @@ void RunTaskbarSystemMonitorLoop() {
                 }
 
                 float secDipW = 64.0f;
-                float secDipH = 36.0f;
+                float secTrayDipH = 36.0f;
                 secTrayPxW = std::max(32, static_cast<int>(std::ceil(secDipW * secScale)));
-                int secTrayPxH = std::max(22, std::min(secTrayH - 4, static_cast<int>(std::ceil(secDipH * secScale))));
+                int secTrayPxH = std::max(22, std::min(secTrayH - 4, static_cast<int>(std::ceil(secTrayDipH * secScale))));
+                secTrayDipH = static_cast<float>(secTrayPxH) / secScale;
 
                 int desiredTrayX = rcSec.right - clockMargin - secTrayPxW;
                 if (!inst.hasAnimTrayX || std::abs(desiredTrayX - inst.animTrayX) > 180.0f) {
@@ -10130,6 +12186,7 @@ void RunTaskbarSystemMonitorLoop() {
                     hoverAnimChanged = true;
                 }
 
+                bool showVolOsd = (nowOsdTick < inst.volumeOsdExpiryTick);
                 float targetOsdA = showVolOsd ? 1.0f : 0.0f;
                 bool osdAnimChanged = false;
                 if (std::abs(targetOsdA - inst.volOsdAlpha) > 0.015f) {
@@ -10147,6 +12204,7 @@ void RunTaskbarSystemMonitorLoop() {
                                        volChanged ||
                                        (curWifi != inst.lastHasWifi) ||
                                        (curEth != inst.lastHasEthernet) ||
+                                       (curNet != inst.lastHasNetwork) ||
                                        (inst.hoverZone != inst.lastHoverZone) ||
                                        (wifiPopVis != inst.lastWifiPopupOpen) ||
                                        (audioPopVis != inst.lastAudioPopupOpen) ||
@@ -10166,6 +12224,7 @@ void RunTaskbarSystemMonitorLoop() {
                 inst.lastMuted = curMuted;
                 inst.lastHasWifi = curWifi;
                 inst.lastHasEthernet = curEth;
+                inst.lastHasNetwork = curNet;
                 inst.lastHoverZone = inst.hoverZone;
                 inst.lastWifiPopupOpen = wifiPopVis;
                 inst.lastAudioPopupOpen = audioPopVis;
@@ -10175,23 +12234,11 @@ void RunTaskbarSystemMonitorLoop() {
                     RenderSecondaryTrayBitmap(
                         inst.hTrayWidget, inst, d2dFactory,
                         fmtTrayGlyph, fmtTrayOsd,
-                        secTrayPxW, secTrayPxH, secDipW, secDipH,
+                        secTrayPxW, secTrayPxH, secDipW, secTrayDipH,
                         secDpi, lightTheme,
                         curWifi, curEth, curNet,
                         curMasterVol, curMuted, showVolOsd,
                         targetTrayX, targetTrayY);
-                }
-                if (g_audioDefaultDeviceChanged.exchange(false)) {
-                    RebindAudioEndpointVolume();
-                    if (g_secAudioPopupHwnd && IsWindowVisible(g_secAudioPopupHwnd) && !g_audioPopupState.draggingSlider) {
-                        EnumerateAudioOutputDevices(g_audioPopupState.devices, g_audioPopupState.fxSoundManaging, g_audioPopupState.fxExePath);
-                        ApplyPendingFxTarget(g_audioPopupState);
-                        UpdateAudioPopupPlayingState(g_audioPopupState, false);
-                        RenderAudioPopup();
-                        SetTimer(g_secAudioPopupHwnd, kTimerLiveSyncAudioPopup, 180, nullptr);
-                    }
-                } else if (volChanged && g_secAudioPopupHwnd && IsWindowVisible(g_secAudioPopupHwnd) && !g_audioPopupState.draggingSlider) {
-                    RenderAudioPopup();
                 }
 
                 if (!trayWasVis) {
@@ -10215,21 +12262,23 @@ void RunTaskbarSystemMonitorLoop() {
                 if (inst.hStatsWidget && IsWindowVisible(inst.hStatsWidget)) ShowWindow(inst.hStatsWidget, SW_HIDE);
             } else {
                 if (!inst.hStatsWidget) {
-                    inst.hStatsWidget = createSecondaryStatsWidget();
+                    inst.hStatsWidget = createSecondaryStatsWidget(&inst);
                 }
 
+                float secStatsDipH = baseDipH;
                 int secStatsPxW = std::max(32, static_cast<int>(std::ceil(dipW * secScale)));
-                int secStatsPxH = std::max(22, std::min(secTrayH - 4, static_cast<int>(std::ceil(dipH * secScale))));
+                int secStatsPxH = std::max(22, std::min(secTrayH - 4, static_cast<int>(std::ceil(secStatsDipH * secScale))));
+                secStatsDipH = static_cast<float>(secStatsPxH) / secScale;
 
                 int rightAnchor = settings.enableSecondaryMonitorTray ? targetTrayX : (rcSec.right - clockMargin);
                 int baseDefaultSecX = rightAnchor - secStatsPxW - static_cast<int>(8.0f * secScale);
                 int minAllowedSecX = rcSec.left + static_cast<int>(4.0f * secScale);
                 int maxAllowedSecX = std::max(minAllowedSecX, rightAnchor - secStatsPxW - 2);
-                g_cachedBaseDefaultSecX.store(baseDefaultSecX);
-                g_cachedMinAllowedSecX.store(minAllowedSecX);
-                g_cachedMaxAllowedSecX.store(maxAllowedSecX);
+                inst.baseDefaultX = baseDefaultSecX;
+                inst.minAllowedX = minAllowedSecX;
+                inst.maxAllowedX = maxAllowedSecX;
 
-                int desiredStatsX = std::clamp(baseDefaultSecX + g_secUserOffsetX.load(), minAllowedSecX, maxAllowedSecX);
+                int desiredStatsX = std::clamp(baseDefaultSecX + inst.userOffsetX, minAllowedSecX, maxAllowedSecX);
                 bool draggingThisStats = g_isDraggingWidget.load() && (g_draggedHwnd.load() == inst.hStatsWidget);
                 if (draggingThisStats || !inst.hasAnimStatsX || std::abs(desiredStatsX - inst.animStatsX) > 180.0f) {
                     inst.animStatsX = static_cast<float>(desiredStatsX);
@@ -10263,7 +12312,7 @@ void RunTaskbarSystemMonitorLoop() {
                     RenderStatsBitmapToLayeredWindow(
                         inst.hStatsWidget, inst.statsSurface, cols, d2dFactory,
                         fmtLabel, fmtValue, fmtCenter,
-                        secStatsPxW, secStatsPxH, dipW, dipH,
+                        secStatsPxW, secStatsPxH, dipW, secStatsDipH,
                         secDpi, lightTheme, padX, colGap,
                         targetStatsX, targetStatsY);
                     inst.lastStatsMetricsGen = metricsGen;
@@ -10296,7 +12345,8 @@ void RunTaskbarSystemMonitorLoop() {
     }
 
     HANDLE waitHandles[2] = { g_sysMonitorStopEvent, g_sysMonitorWakeEvent };
-    while (!g_shuttingDown) {
+    ULONGLONG lastPresUpdateTick = 0;
+    while (!g_shuttingDown && waitHandles[0] && waitHandles[1]) {
         // Adaptive frame pacing: 8ms (~120fps) during popup slide/fade, hover fade, OSD cross-fade, or tray glide;
         // 250ms ultra-low-CPU sleep when idle (woken immediately at 0ms on any mouse/tray/audio event).
         bool audioPlayFadeBusy = g_secAudioPopupHwnd && IsWindowVisible(g_secAudioPopupHwnd) &&
@@ -10304,17 +12354,23 @@ void RunTaskbarSystemMonitorLoop() {
         bool popupAnimBusy = g_audioPopupSurface.animActive || g_wifiPopupSurface.animActive || audioPlayFadeBusy;
         DWORD waitMs = (anySecondaryAnimating || popupAnimBusy) ? 8 : 250;
         DWORD waitRes = MsgWaitForMultipleObjects(2, waitHandles, FALSE, waitMs, QS_ALLINPUT);
-        if (g_shuttingDown || waitRes == WAIT_OBJECT_0) {
+        if (g_shuttingDown || waitRes == WAIT_OBJECT_0 || waitRes == WAIT_FAILED) {
             break;
         }
 
+        bool gotQuit = false;
+        bool hadInput = false;
         MSG msg{};
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) break;
+            if (msg.message == WM_QUIT) {
+                gotQuit = true;
+                break;
+            }
+            hadInput = true;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        if (g_shuttingDown) break;
+        if (gotQuit || g_shuttingDown) break;
 
         ULONGLONG nowLoopTick = GetTickCount64();
         g_audioPopupSurface.TickAnimation(g_secAudioPopupHwnd, nowLoopTick);
@@ -10343,11 +12399,24 @@ void RunTaskbarSystemMonitorLoop() {
             g_hasActiveEthernet.store(e);
             g_hasActiveNetwork.store(c);
         }
-        updateWidgetPresentation(s, false);
+        bool topologyDirty = g_displayTopologyChanged.exchange(false);
+        if (topologyDirty) {
+            g_primaryTrayMargin.store(0);
+        }
+        bool wokeByEvent = (waitRes == WAIT_OBJECT_0 + 1);
+        if (topologyDirty || wokeByEvent || hadInput || anySecondaryAnimating ||
+            (nowLoopTick - lastPresUpdateTick >= 200)) {
+            updateWidgetPresentation(s, topologyDirty);
+            lastPresUpdateTick = nowLoopTick;
+        }
     }
 
-    if (hTrayEventHook) {
-        UnhookWinEvent(hTrayEventHook);
+    if (hTrayShowHideHook) UnhookWinEvent(hTrayShowHideHook);
+    if (hTrayLocHook) UnhookWinEvent(hTrayLocHook);
+    {
+        AcquireSRWLockExclusive(&g_watchedTraysLock);
+        g_watchedSecondaryTrayHwnds.clear();
+        ReleaseSRWLockExclusive(&g_watchedTraysLock);
     }
     g_cachedPrimaryTrayHwnd.store(nullptr);
     g_statsWidgetHwnd.store(nullptr);
@@ -10368,10 +12437,22 @@ void RunTaskbarSystemMonitorLoop() {
     for (auto& entry : secondaryInstances) {
         entry->traySurface.Release();
         entry->statsSurface.Release();
-        if (entry->hTrayWidget && IsWindow(entry->hTrayWidget)) DestroyWindow(entry->hTrayWidget);
-        if (entry->hStatsWidget && IsWindow(entry->hStatsWidget)) DestroyWindow(entry->hStatsWidget);
+        if (entry->hTrayWidget && IsWindow(entry->hTrayWidget)) {
+            UnregisterActiveMenuHwnd(entry->hTrayWidget);
+            SetWindowLongPtrW(entry->hTrayWidget, GWLP_USERDATA, 0);
+            DestroyWindow(entry->hTrayWidget);
+        }
+        if (entry->hStatsWidget && IsWindow(entry->hStatsWidget)) {
+            UnregisterActiveMenuHwnd(entry->hStatsWidget);
+            SetWindowLongPtrW(entry->hStatsWidget, GWLP_USERDATA, 0);
+            DestroyWindow(entry->hStatsWidget);
+        }
     }
     secondaryInstances.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_activeMenuHwndsMutex);
+        g_activeMenuHwnds.clear();
+    }
 
     if (statsClassReg) UnregisterClassW(kStatsWidgetClassName, hInst);
     if (secTrayClassReg) UnregisterClassW(kSecondaryTrayWidgetClassName, hInst);
@@ -10387,7 +12468,6 @@ void RunTaskbarSystemMonitorLoop() {
     g_secPopupD2dFactory = nullptr;
 
     if (fmtTrayGlyph) fmtTrayGlyph->Release();
-    if (fmtTrayText) fmtTrayText->Release();
     if (fmtTrayOsd) fmtTrayOsd->Release();
 
     if (fmtLabel) fmtLabel->Release();
@@ -10404,6 +12484,7 @@ void RunTaskbarSystemMonitorLoop() {
         if (ownsSingleInstMutex) ReleaseMutex(hSingleInstMutex);
         CloseHandle(hSingleInstMutex);
     }
+    g_sysMonitorThreadId.store(0);
 }
 
 void StartTaskbarSystemMonitor() {
@@ -10418,6 +12499,7 @@ void StartTaskbarSystemMonitor() {
     if (g_sysMonitorRunning.exchange(true)) return;
 
     std::lock_guard<std::mutex> lock(g_sysMonitorMutex);
+    AcquireSRWLockExclusive(&g_sysMonitorEventsLock);
     if (!g_sysMonitorStopEvent) {
         g_sysMonitorStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     } else {
@@ -10426,6 +12508,14 @@ void StartTaskbarSystemMonitor() {
     if (!g_sysMonitorWakeEvent) {
         g_sysMonitorWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     }
+    bool eventsOk = (g_sysMonitorStopEvent != nullptr && g_sysMonitorWakeEvent != nullptr);
+    ReleaseSRWLockExclusive(&g_sysMonitorEventsLock);
+
+    if (!eventsOk) {
+        g_sysMonitorRunning = false;
+        return;
+    }
+
     if (g_sysMonitorThread && g_sysMonitorThread->joinable()) {
         g_sysMonitorThread->join();
     }
@@ -10444,18 +12534,30 @@ void StartTaskbarSystemMonitor() {
 }
 
 void NotifyTaskbarSystemMonitorSettingsChanged() {
-    if (g_sysMonitorWakeEvent) {
-        SetEvent(g_sysMonitorWakeEvent);
-    }
+    SignalSysMonitorWake();
 }
 
 void StopTaskbarSystemMonitor() {
-    if (g_sysMonitorStopEvent) {
-        SetEvent(g_sysMonitorStopEvent);
-    }
+    SignalSysMonitorStop();
     if (HWND hw = g_statsWidgetHwnd.load()) {
         PostMessageW(hw, WM_CANCELMODE, 0, 0);
         PostMessageW(hw, WM_NULL, 0, 0);
+    }
+    {
+        std::vector<HWND> menuHwnds;
+        {
+            std::lock_guard<std::mutex> lock(g_activeMenuHwndsMutex);
+            menuHwnds = g_activeMenuHwnds;
+        }
+        for (HWND hw : menuHwnds) {
+            if (hw && IsWindow(hw)) {
+                PostMessageW(hw, WM_CANCELMODE, 0, 0);
+                PostMessageW(hw, WM_NULL, 0, 0);
+            }
+        }
+    }
+    if (DWORD tid = g_sysMonitorThreadId.load()) {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
     }
     std::optional<std::thread> worker, pingWorker, uiaWorker;
     {
@@ -10478,6 +12580,7 @@ void StopTaskbarSystemMonitor() {
     }
     {
         std::lock_guard<std::mutex> lock(g_sysMonitorMutex);
+        AcquireSRWLockExclusive(&g_sysMonitorEventsLock);
         if (g_sysMonitorStopEvent) {
             CloseHandle(g_sysMonitorStopEvent);
             g_sysMonitorStopEvent = nullptr;
@@ -10486,6 +12589,7 @@ void StopTaskbarSystemMonitor() {
             CloseHandle(g_sysMonitorWakeEvent);
             g_sysMonitorWakeEvent = nullptr;
         }
+        ReleaseSRWLockExclusive(&g_sysMonitorEventsLock);
     }
     g_sysMonitorRunning = false;
 }
@@ -10533,11 +12637,26 @@ void UnhookPendingPostHooks() {
     for (HHOOK hook : hooks) UnhookWindowsHookEx(hook);
 }
 
+using RunFromWindowThreadProc_t = void(WINAPI*)(PVOID parameter);
+
+struct RunFromWindowThreadPostParam {
+    RunFromWindowThreadProc_t proc;
+    PVOID procParam;
+    HHOOK hook;
+};
+
 void DrainPendingRunFromWindowThreadPostsOnCurrentThread() {
     const UINT message = g_runFromWindowThreadViaPostMessageMsg.load();
     if (!message) return;
     MSG msg;
-    while (PeekMessageW(&msg, nullptr, message, message, PM_REMOVE)) {}
+    while (PeekMessageW(&msg, nullptr, message, message, PM_REMOVE)) {
+        auto* param = reinterpret_cast<RunFromWindowThreadPostParam*>(msg.lParam);
+        if (param) {
+            ForgetPendingPostHook(param->hook);
+            UnhookWindowsHookEx(param->hook);
+            delete param;
+        }
+    }
 }
 
 void InitializeForCurrentThread() {
@@ -10555,7 +12674,7 @@ void UninitializeForCurrentThread() {
     g_initializedForThread = false;
 }
 
-using RunFromWindowThreadProc_t = void(WINAPI*)(PVOID parameter);
+std::atomic<WPARAM> g_runFromWindowThreadSeq{1};
 
 bool RunFromWindowThread(HWND hWnd, RunFromWindowThreadProc_t proc, PVOID procParam) {
     static const UINT runFromWindowThreadRegisteredMsg =
@@ -10563,6 +12682,7 @@ bool RunFromWindowThread(HWND hWnd, RunFromWindowThreadProc_t proc, PVOID procPa
     struct RUN_FROM_WINDOW_THREAD_PARAM {
         RunFromWindowThreadProc_t proc;
         PVOID procParam;
+        WPARAM token;
     };
     DWORD dwThreadId = GetWindowThreadProcessId(hWnd, nullptr);
     if (dwThreadId == 0) return false;
@@ -10576,9 +12696,11 @@ bool RunFromWindowThread(HWND hWnd, RunFromWindowThreadProc_t proc, PVOID procPa
         [](int nCode, WPARAM wParam, LPARAM lParam) -> LRESULT {
             if (nCode == HC_ACTION) {
                 const CWPSTRUCT* cwp = reinterpret_cast<const CWPSTRUCT*>(lParam);
-                if (cwp->message == runFromWindowThreadRegisteredMsg) {
+                if (cwp->message == runFromWindowThreadRegisteredMsg && cwp->lParam != 0) {
                     auto* param = reinterpret_cast<RUN_FROM_WINDOW_THREAD_PARAM*>(cwp->lParam);
-                    param->proc(param->procParam);
+                    if (param->token == cwp->wParam) {
+                        param->proc(param->procParam);
+                    }
                 }
             }
             return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -10586,18 +12708,18 @@ bool RunFromWindowThread(HWND hWnd, RunFromWindowThreadProc_t proc, PVOID procPa
         nullptr, dwThreadId);
     if (!hook) return false;
 
-    RUN_FROM_WINDOW_THREAD_PARAM param{proc, procParam};
-    SendMessageW(hWnd, runFromWindowThreadRegisteredMsg, 0, reinterpret_cast<LPARAM>(&param));
+    WPARAM token = g_runFromWindowThreadSeq.fetch_add(1, std::memory_order_relaxed);
+    if (token == 0) token = g_runFromWindowThreadSeq.fetch_add(1, std::memory_order_relaxed);
+    RUN_FROM_WINDOW_THREAD_PARAM param{proc, procParam, token};
+    DWORD_PTR sendRes = 0;
+    LRESULT ok = SendMessageTimeoutW(
+        hWnd, runFromWindowThreadRegisteredMsg, token, reinterpret_cast<LPARAM>(&param),
+        SMTO_ABORTIFHUNG | SMTO_NORMAL, 2000, &sendRes);
     UnhookWindowsHookEx(hook);
-    return true;
+    return ok != 0;
 }
 
 bool RunFromWindowThreadViaPostMessage(HWND hWnd, RunFromWindowThreadProc_t proc, PVOID procParam) {
-    struct RUN_FROM_WINDOW_THREAD_PARAM {
-        RunFromWindowThreadProc_t proc;
-        PVOID procParam;
-        HHOOK hook;
-    };
     const UINT message = RunFromWindowThreadViaPostMessageMsg();
     DWORD dwThreadId = GetWindowThreadProcessId(hWnd, nullptr);
     if (dwThreadId == 0) return false;
@@ -10608,7 +12730,7 @@ bool RunFromWindowThreadViaPostMessage(HWND hWnd, RunFromWindowThreadProc_t proc
             if (nCode == HC_ACTION && wParam == PM_REMOVE) {
                 MSG* msg = reinterpret_cast<MSG*>(lParam);
                 if (msg->message == g_runFromWindowThreadViaPostMessageMsg.load()) {
-                    auto* param = reinterpret_cast<RUN_FROM_WINDOW_THREAD_PARAM*>(msg->lParam);
+                    auto* param = reinterpret_cast<RunFromWindowThreadPostParam*>(msg->lParam);
                     if (param) {
                         ForgetPendingPostHook(param->hook);
                         if (!g_shuttingDown) {
@@ -10625,7 +12747,7 @@ bool RunFromWindowThreadViaPostMessage(HWND hWnd, RunFromWindowThreadProc_t proc
         nullptr, dwThreadId);
     if (!hook) return false;
 
-    auto* param = new RUN_FROM_WINDOW_THREAD_PARAM{proc, procParam, hook};
+    auto* param = new RunFromWindowThreadPostParam{proc, procParam, hook};
     RememberPendingPostHook(hook);
     if (!PostMessageW(hWnd, message, 0, reinterpret_cast<LPARAM>(param))) {
         ForgetPendingPostHook(hook);
@@ -10669,7 +12791,8 @@ void NotifyCalendarUiAfterIcsSync() {
     if (g_target == Target::Explorer) return;
 
     for (auto hCoreWnd : GetCalendarWindows()) {
-        RunFromWindowThreadViaPostMessage(
+        if (!IsWindowVisible(hCoreWnd)) continue;
+        RunFromWindowThread(
             hCoreWnd,
             [](PVOID) {
                 if (!g_shuttingDown && GetSettings().enableCalendarFlyout) {
@@ -10683,12 +12806,19 @@ void NotifyCalendarUiAfterIcsSync() {
 }
 
 void OnWindowCreated(HWND hWnd, LPCWSTR lpClassName) {
-    if (g_shuttingDown) return;
-    BOOL bTextualClassName = ((ULONG_PTR)lpClassName & ~(ULONG_PTR)0xffff) != 0;
-    if (!bTextualClassName || !IsCalendarWindowClass(lpClassName)) return;
+    if (g_shuttingDown || !hWnd) return;
+    WCHAR resolvedClass[64]{};
+    PCWSTR classToCheck = nullptr;
+    if (((ULONG_PTR)lpClassName & ~(ULONG_PTR)0xffff) != 0) {
+        classToCheck = lpClassName;
+    } else if (GetClassNameW(hWnd, resolvedClass, ARRAYSIZE(resolvedClass)) > 0) {
+        classToCheck = resolvedClass;
+    }
+    if (!classToCheck || !IsCalendarWindowClass(classToCheck)) return;
     RunFromWindowThreadViaPostMessage(
         hWnd,
         [](PVOID) {
+            if (g_shuttingDown) return;
             InitializeForCurrentThread();
             OnCalendarOpenedOnCurrentThread();
         },
@@ -10740,7 +12870,7 @@ using ShowWindow_t = decltype(&ShowWindow);
 ShowWindow_t ShowWindow_Original;
 BOOL WINAPI ShowWindow_Hook(HWND hWnd, int nCmdShow) {
     const BOOL wasVisible = ShowWindow_Original(hWnd, nCmdShow);
-    if (nCmdShow != SW_HIDE) OnWindowShown(hWnd);
+    if (!g_shuttingDown && nCmdShow != SW_HIDE) OnWindowShown(hWnd);
     return wasVisible;
 }
 

@@ -1,6 +1,6 @@
 # 🌕 Lịch Vạn Niên, Tử Vi Phong Thủy & Tiện Ích Taskbar Đa Màn Hình
 
-![Version](https://img.shields.io/badge/version-0.2.6-blue)
+![Version](https://img.shields.io/badge/version-0.2.7-blue)
 [![Latest Release](https://img.shields.io/github/v/release/Bewbungbu/vn-lunar-almanac-horoscope?label=latest%20release&color=brightgreen)](https://github.com/Bewbungbu/vn-lunar-almanac-horoscope/releases/latest)
 ![Platform](https://img.shields.io/badge/platform-Windows%2011%20%7C%20Windows%2010%20(x86--64)-0078D6)
 ![Windhawk](https://img.shields.io/badge/Windhawk-Mod-orange)
@@ -22,17 +22,17 @@ Bản Mod dành cho **Windhawk** (hỗ trợ đầy đủ **Windows 11** và **W
 
 | Khay Lịch tháng Âm lịch | Bảng Chi tiết Bát Tự & Tử Vi | Hộp chú thích (Tooltip) |
 | :---: | :---: | :---: |
-| ![Khay Lịch tháng](./images/calendar-flyout.png) | ![Bảng chi tiết Tử Vi](./images/horoscope-detail.png) | ![Tooltip đồng hồ](./images/tooltip-preview.png) |
+| ![Khay Lịch tháng](./H%C3%ACnh/Screenshot%202026-10-22%20123401.png) | ![Bảng chi tiết Tử Vi](./H%C3%ACnh/Screenshot%202026-10-22%20123307.png) | ![Tooltip đồng hồ](./H%C3%ACnh/Screenshot%202026-10-22%20123341.png) |
 
 ### 2. Khung Thông số hệ thống trực tiếp trên Taskbar (CPU, GPU, RAM, Mạng, Ping)
 
-![Khung thông số hệ thống trên Taskbar](./images/taskbar-system-stats.png)
+![Khung thông số hệ thống trên Taskbar](./H%C3%ACnh/taskbar-system-stats.png)
 
 ### 3. Tiện ích Đa Màn Hình: Cụm Wi-Fi & Âm thanh độc lập trên Màn hình phụ (Fluent UI 120fps)
 
 | 2 nút Wi-Fi & Âm thanh trên Taskbar phụ | Bảng điều khiển Wi-Fi & Mạng | Bảng điều khiển Âm thanh (hỗ trợ FxSound) |
 | :---: | :---: | :---: |
-| ![Cụm nút trên Taskbar phụ](./images/secondary-tray-wifi-audio.png) | ![Bảng Wi-Fi màn hình phụ](./images/secondary-popup-wifi.png) | ![Bảng Âm thanh màn hình phụ](./images/secondary-popup-audio.png) |
+| ![Cụm nút trên Taskbar phụ](./H%C3%ACnh/secondary-tray-wifi-audio.png) | ![Bảng Wi-Fi màn hình phụ](./H%C3%ACnh/secondary-popup-wifi.png) | ![Bảng Âm thanh màn hình phụ](./H%C3%ACnh/secondary-popup-audio.png) |
 
 ---
 
@@ -96,9 +96,9 @@ Bản Mod dành cho **Windhawk** (hỗ trợ đầy đủ **Windows 11** và **W
 
 1. Tải và cài đặt phần mềm [Windhawk](https://windhawk.net/).
 2. Mở Windhawk, bấm nút **Create a new mod** (Tạo mod mới) ở góc dưới bên phải.
-3. Chọn đúng tệp mã nguồn tương ứng với hệ điều hành của bạn ở thư mục gốc kho lưu trữ:
-   * **Windows 11:** [`vn-lunar-almanac-horoscope-win11.wh.cpp`](./vn-lunar-almanac-horoscope-win11.wh.cpp)
-   * **Windows 10:** [`vn-lunar-almanac-horoscope-win10.wh.cpp`](./vn-lunar-almanac-horoscope-win10.wh.cpp)
+3. Chọn đúng tệp mã nguồn tương ứng với hệ điều hành của bạn trong thư mục [`Source WinHawk/`](./Source%20WinHawk/):
+   * **Windows 11:** [`Source WinHawk/vn-lunar-almanac-horoscope-win11.wh.cpp`](./Source%20WinHawk/vn-lunar-almanac-horoscope-win11.wh.cpp)
+   * **Windows 10:** [`Source WinHawk/vn-lunar-almanac-horoscope-win10.wh.cpp`](./Source%20WinHawk/vn-lunar-almanac-horoscope-win10.wh.cpp)
 4. Sao chép toàn bộ nội dung tệp và dán đè vào trình soạn thảo mã nguồn của Windhawk, sau đó nhấn **Compile Mod** (Biên dịch).
 5. Chuyển sang tab **Settings** (Cài đặt) để bật/tắt các tiện ích mong muốn, nhập Năm sinh Âm lịch và dán link `.ics` Google Calendar của bạn.
 
@@ -115,6 +115,12 @@ Bản Mod dành cho **Windhawk** (hỗ trợ đầy đủ **Windows 11** và **W
 
 ## 📝 Lịch sử cập nhật
 
+* **[v0.2.7](https://github.com/Bewbungbu/vn-lunar-almanac-horoscope/releases/tag/v0.2.7):**
+  * **Bảo mật & Quyền riêng tư:** Mã hóa cache lịch Google Calendar (`.ics`) bằng Windows DPAPI (tự dọn cache plaintext cũ), bắt buộc `https://`, xác thực chữ ký số Authenticode & đường dẫn `Program Files` cho `FxSound.exe`, chống gộp nhầm Wi-Fi giả mạo (evil-twin) và lọc ký tự điều khiển/BiDi trong SSID.
+  * **Chống Crash & Ổn định:** Bọc toàn bộ hook/callback WinRT khi unload, triệt tiêu deadlock khi tắt mod lúc mở menu chuột phải, chống treo `RunFromWindowThread`, hỗ trợ `D2DERR_RECREATE_TARGET`, vá rò rỉ `HBITMAP`, tự rebind Audio khi đổi thiết bị.
+  * **Chính xác Lịch & Đo đạc:** Chuẩn hóa 12 Trực theo tháng Tiết khí, nâng cấp parser `.ics` (`VTIMEZONE`/`TZID`, `RECURRENCE-ID`, `DURATION`, `BYDAY` theo thứ tự), đo GPU theo từng engine vật lý khớp Task Manager, nâng cấp Ping sang `IcmpSendEcho2` hủy tức thì.
+  * **Nâng cấp UI Đa màn hình:** Kéo thả độc lập cho 3+ màn hình, phát hiện Fullscreen đa màn hình chính xác, tự co giãn popup Wi-Fi/Âm thanh theo DPI & thêm thanh cuộn Fluent, hỗ trợ điều hướng bàn phím & touchpad mượt, OSD `%` âm lượng riêng từng màn hình, nâng cấp Acrylic Tooltip hỗ trợ Light/Dark theme trên Windows 10.
+  * **Popup Wi-Fi thông minh (màn hình phụ):** Chọn dòng Wi-Fi không tự ý ngắt/kết nối (chỉ thực thi khi bấm đúng nút), hỗ trợ **nhập mật khẩu Wi-Fi trực tiếp trong popup** (ẩn/hiện mật khẩu, tạo profile `WlanSetProfile` hỗ trợ WPA3/WPA2/WPA/WEP/Open), bổ sung ô tick **Kết nối tự động**, nút **Quên (Forget)** và cơ chế **tự xóa profile lỗi & mở lại ô nhập mật khẩu** khi nhập sai mật khẩu.
 * **[v0.2.6](https://github.com/Bewbungbu/vn-lunar-almanac-horoscope/releases/tag/v0.2.6):**
   * Chống nhân đôi / đè widget khi Windows khởi chạy thêm tiến trình `explorer.exe` phụ (File Explorer / Control Panel) nhờ kiểm tra chủ sở hữu `Shell_TrayWnd` và khóa single-instance mutex.
   * Tối ưu CPU/GPU/GDI và đồng bộ thời gian thực độc lập giữa khung thông số màn hình chính và màn hình phụ (`metricsGen`).
